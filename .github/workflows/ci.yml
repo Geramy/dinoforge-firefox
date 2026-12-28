@@ -1,0 +1,43 @@
+name: DinoForge Firefox CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  webrender-loom-and-gecko-bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test webrender-loom (zero warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --manifest-path webrender-loom/Cargo.toml
+          cargo build --manifest-path webrender-loom/Cargo.toml
+
+      - name: Build & test C++20 Gecko widget, AppShell, cubeb, and WebRender-Loom FFI
+        run: |
+          clang -Wall -Wextra -Werror -DDF_STANDALONE_SHIM \
+            -c tests/standalone_libdino_stub.c -o /tmp/df_stub.o
+          clang++ -std=c++20 -Wall -Wextra -Werror -DDF_STANDALONE_SHIM -DDF_LINK_WEBRENDER_LOOM \
+            -Iwidget/dinoforge -Imedia/cubeb_dinoforge -Iwebrender-loom/include \
+            widget/dinoforge/nsDinoforgeWidget.cpp \
+            widget/dinoforge/nsDinoforgeAppShell.cpp \
+            media/cubeb_dinoforge/cubeb_dinoforge.cpp \
+            tests/test_firefox_port.cpp \
+            /tmp/df_stub.o \
+            webrender-loom/target/debug/libwebrender_loom.a \
+            -lpthread -ldl -lm -o /tmp/test_firefox_port
+          /tmp/test_firefox_port
+
+      - name: Validate overlay script syntax
+        run: bash -n scripts/apply-to-mozilla-central.sh

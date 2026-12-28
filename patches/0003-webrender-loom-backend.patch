@@ -1,0 +1,26 @@
+From: DinoForgeOS Project <dev@dinoforge.os>
+Subject: [PATCH 3/4] gfx/wr: wire webrender-loom Loom GPU shader backend
+
+Replaces GL/EGL/ANGLE shader compilation in WebRender with DinoForgeOS's
+`webrender-loom` crate (`.loom` -> `.lbin` multi-ISA compiler + tiled BGRA8 pipeline).
+
+---
+ gfx/wr/webrender/Cargo.toml | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/gfx/wr/webrender/Cargo.toml b/gfx/wr/webrender/Cargo.toml
+index 111111111111..222222222222 100644
+--- a/gfx/wr/webrender/Cargo.toml
++++ b/gfx/wr/webrender/Cargo.toml
+@@ -18,6 +18,10 @@ sw_compositor = []
+ capture = ["webrender_api/serialize", "ron", "serde", "png"]
+ replay = ["webrender_api/deserialize", "ron", "serde"]
++dinoforge_loom = ["dep:webrender-loom"]
+ 
+ [dependencies]
++webrender-loom = { path = "../webrender-loom", optional = true }
++
++[target.'cfg(target_os = "dinoforge")'.dependencies]
++webrender-loom = { path = "../webrender-loom" }
+-- 
+2.47.0

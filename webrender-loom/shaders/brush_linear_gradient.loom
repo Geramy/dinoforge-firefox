@@ -1,0 +1,30 @@
+// WebRender brush_linear_gradient shader in DinoForgeOS Loom IR syntax.
+// Computes 8-bit fixed-point per-channel BGRA8 linear gradient interpolation.
+module webrender.brush_linear_gradient;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_brush_linear_gradient(
+    fb: global *mut u32,
+    stride_px: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    c0_bgra: u32,
+    c1_bgra: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let t = (lx * 255) / rect_w;
+        let inv_t = 255 - t;
+        let b = (((c0_bgra & 255) * inv_t) + ((c1_bgra & 255) * t)) / 255;
+        let g = ((((c0_bgra >> 8) & 255) * inv_t) + (((c1_bgra >> 8) & 255) * t)) / 255;
+        let r = ((((c0_bgra >> 16) & 255) * inv_t) + (((c1_bgra >> 16) & 255) * t)) / 255;
+        let a = ((((c0_bgra >> 24) & 255) * inv_t) + (((c1_bgra >> 24) & 255) * t)) / 255;
+        let packed = b | (g << 8) | (r << 16) | (a << 24);
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        fb[py * stride_px + px] = packed;
+    }
+}

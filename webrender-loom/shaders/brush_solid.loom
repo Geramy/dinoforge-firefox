@@ -1,0 +1,22 @@
+// WebRender brush_solid shader in DinoForgeOS Loom IR syntax.
+// Fills an axis-aligned rectangular region in BGRA8 swapchain memory.
+module webrender.brush_solid;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_brush_solid(
+    fb: global *mut u32,
+    stride_px: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    bgra: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        fb[py * stride_px + px] = bgra;
+    }
+}

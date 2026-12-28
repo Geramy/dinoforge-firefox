@@ -1,0 +1,75 @@
+From: DinoForgeOS Project <dev@dinoforge.os>
+Subject: [PATCH 1/4] build: recognize *-unknown-dinoforge target and dinoforge-loom toolkit
+
+Adds DinoForgeOS (`x86_64-unknown-dinoforge`, `aarch64-unknown-dinoforge`) to
+Mozilla's `moz.configure` target triple validation and allows selecting
+`--enable-default-toolkit=dinoforge-loom` without requiring GTK3, X11, or Wayland.
+
+---
+ build/moz.configure/init.configure       | 12 ++++++++++++
+ build/moz.configure/toolkit.configure    | 11 +++++++++++
+ python/mozbuild/mozbuild/configure/util.py |  4 ++++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/build/moz.configure/init.configure b/build/moz.configure/init.configure
+index 111111111111..222222222222 100644
+--- a/build/moz.configure/init.configure
++++ b/build/moz.configure/init.configure
+@@ -680,6 +680,12 @@ def split_triplet(triplet, allow_wasi=False):
+         canonical_os = "WASI"
+         canonical_kernel = "WASI"
++    elif os.startswith("dinoforge"):
++        canonical_os = "DinoForge"
++        canonical_kernel = "DinoForge"
++        # DinoForgeOS targets use capability-native libdino + Loom GPU runtime
++        endianness = "little"
+     else:
+         die("Unknown OS: %s" % os)
+ 
+@@ -710,6 +716,12 @@ def target_os_defines(target):
+     if target.os == "WASI":
+         return namespace(XP_UNIX=False)
++    if target.os == "DinoForge":
++        return namespace(
++            XP_UNIX=True,
++            XP_DINOFORGE=True,
++            MOZ_WIDGET_DINOFORGE=True,
++        )
+     return namespace(XP_UNIX=True)
+ 
+diff --git a/build/moz.configure/toolkit.configure b/build/moz.configure/toolkit.configure
+index 333333333333..444444444444 100644
+--- a/build/moz.configure/toolkit.configure
++++ b/build/moz.configure/toolkit.configure
+@@ -160,6 +160,11 @@ def toolkit_choices(target):
+         return ("cairo-uikit",)
+     if target.os == "Android":
+         return ("cairo-android",)
++    if target.os == "DinoForge":
++        return ("dinoforge-loom",)
+     return ("cairo-gtk3", "cairo-gtk3-wayland", "cairo-gtk3-x11-wayland")
+ 
+@@ -198,6 +203,12 @@ def toolkit_defines(toolkit):
+         return namespace(
+             MOZ_WIDGET_TOOLKIT="dinoforge-loom",
+             MOZ_DINOFORGE_LOOM=True,
++            MOZ_X11=False,
++            MOZ_WAYLAND=False,
++            MOZ_WIDGET_GTK=False,
+         )
+ 
+diff --git a/python/mozbuild/mozbuild/configure/util.py b/python/mozbuild/mozbuild/configure/util.py
+index 555555555555..666666666666 100644
+--- a/python/mozbuild/mozbuild/configure/util.py
++++ b/python/mozbuild/mozbuild/configure/util.py
+@@ -42,6 +42,10 @@ KNOWN_NON_POSIX_SYSTEMS = {
+     "WINNT",
+     "WASI",
+ }
++
++DINOFORGE_CUSTOM_RUST_TARGETS = {
++    "x86_64-unknown-dinoforge",
++    "aarch64-unknown-dinoforge",
++}
+-- 
+2.47.0

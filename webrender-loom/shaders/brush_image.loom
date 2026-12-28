@@ -1,0 +1,24 @@
+// WebRender brush_image shader in DinoForgeOS Loom IR syntax.
+// Samples a BGRA8 texture atlas/surface and writes into the target framebuffer.
+module webrender.brush_image;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_brush_image(
+    fb: global *mut u32,
+    stride_px: u32,
+    src: global *const u32,
+    src_stride: u32,
+    dst_x: u32,
+    dst_y: u32,
+    width: u32,
+    height: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < width && ly < height {
+        let texel = src[ly * src_stride + lx];
+        let px = dst_x + lx;
+        let py = dst_y + ly;
+        fb[py * stride_px + px] = texel;
+    }
+}

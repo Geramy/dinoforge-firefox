@@ -1,0 +1,26 @@
+// WebRender cs_blur separable 3-tap box blur pass in DinoForgeOS Loom IR syntax.
+// Powers CSS filter: blur(), backdrop-filter, and Liquid Glass frosted panes.
+module webrender.cs_blur;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_cs_blur(
+    src: global *const u32,
+    dst: global *mut u32,
+    stride_px: u32,
+    width: u32,
+    height: u32
+) {
+    let x = @loom.global_id_x();
+    let y = @loom.global_id_y();
+    if x > 0 && x + 1 < width && y < height {
+        let row = y * stride_px;
+        let p0 = src[row + x - 1];
+        let p1 = src[row + x];
+        let p2 = src[row + x + 1];
+        let b = ((p0 & 255) + (p1 & 255) + (p2 & 255)) / 3;
+        let g = (((p0 >> 8) & 255) + ((p1 >> 8) & 255) + ((p2 >> 8) & 255)) / 3;
+        let r = (((p0 >> 16) & 255) + ((p1 >> 16) & 255) + ((p2 >> 16) & 255)) / 3;
+        let a = (((p0 >> 24) & 255) + ((p1 >> 24) & 255) + ((p2 >> 24) & 255)) / 3;
+        dst[row + x] = b | (g << 8) | (r << 16) | (a << 24);
+    }
+}

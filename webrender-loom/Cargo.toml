@@ -1,0 +1,17 @@
+[package]
+name = "webrender-loom"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0 OR Apache-2.0"
+description = "Mozilla WebRender shader compiler & tiled rasterizer backend targeting DinoForgeOS Loom GPU IR"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[workspace]

@@ -1,0 +1,19 @@
+# Mozilla Firefox Cross-Compilation Config for DinoForgeOS (ARM64 / Edge 70 Fusion & Apple HVF)
+ac_add_options --enable-application=browser
+ac_add_options --target=aarch64-unknown-dinoforge
+ac_add_options --enable-default-toolkit=dinoforge-loom
+ac_add_options --disable-dbus
+ac_add_options --disable-pulseaudio
+ac_add_options --disable-alsa
+ac_add_options --disable-crashreporter
+ac_add_options --disable-updater
+ac_add_options --disable-tests
+ac_add_options --enable-release
+ac_add_options --enable-optimize="-O2"
+ac_add_options --enable-eme=widevine
+ac_add_options --with-sysroot=$DINOFORGE_SYSROOT/aarch64
+
+export CC="clang --target=aarch64-unknown-none-elf -I$DINOFORGE_ROOT/runtime/sdk/libdino/include"
+export CXX="clang++ --target=aarch64-unknown-none-elf -std=c++20 -I$DINOFORGE_ROOT/runtime/sdk/libdino/include"
+export RUST_TARGET_PATH="$DINOFORGE_ROOT/ports/firefox/targets"
+export CARGO_TARGET_AARCH64_UNKNOWN_DINOFORGE_LINKER="rust-lld"

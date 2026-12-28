@@ -1,0 +1,31 @@
+From: DinoForgeOS Project <dev@dinoforge.os>
+Subject: [PATCH 4/4] media/libcubeb: wire native DinoForgeOS audio-universal backend
+
+Compiles `cubeb_dinoforge.cpp` as Firefox's native audio output backend on
+DinoForgeOS (`CONFIG["OS_TARGET"] == "DinoForge"`), replacing PulseAudio/ALSA.
+
+---
+ media/libcubeb/src/moz.build | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/media/libcubeb/src/moz.build b/media/libcubeb/src/moz.build
+index 111111111111..222222222222 100644
+--- a/media/libcubeb/src/moz.build
++++ b/media/libcubeb/src/moz.build
+@@ -72,6 +72,15 @@ if CONFIG["OS_TARGET"] == "Android":
+     SOURCES += [
+         "cubeb_opensl.c",
+     ]
++
++if CONFIG["OS_TARGET"] == "DinoForge":
++    SOURCES += [
++        "cubeb_dinoforge/cubeb_dinoforge.cpp",
++    ]
++    DEFINES["USE_DINOFORGE_AUDIO"] = True
++    LOCAL_INCLUDES += [
++        "cubeb_dinoforge",
++    ]
+ 
+ FINAL_LIBRARY = "gkmedias"
+-- 
+2.47.0

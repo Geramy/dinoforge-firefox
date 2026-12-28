@@ -1,0 +1,57 @@
+From: DinoForgeOS Project <dev@dinoforge.os>
+Subject: [PATCH 2/4] widget: wire native DinoForgeOS DfWindowHandle widget & AppShell
+
+Wires `widget/dinoforge/nsDinoforgeWidget.cpp` and `nsDinoforgeAppShell.cpp` into
+`widget/moz.build` when `CONFIG["MOZ_WIDGET_TOOLKIT"] == "dinoforge-loom"`.
+
+---
+ widget/moz.build           |  3 +++
+ widget/dinoforge/moz.build | 26 ++++++++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+ create mode 100644 widget/dinoforge/moz.build
+
+diff --git a/widget/moz.build b/widget/moz.build
+index 111111111111..222222222222 100644
+--- a/widget/moz.build
++++ b/widget/moz.build
+@@ -35,6 +35,9 @@ if toolkit == "cocoa":
+ elif toolkit == "windows":
+     DIRS += ["windows"]
++elif toolkit == "dinoforge-loom":
++    DIRS += ["dinoforge"]
++    DEFINES["MOZ_WIDGET_DINOFORGE"] = True
+ elif toolkit == "android":
+     DIRS += ["android"]
+ 
+diff --git a/widget/dinoforge/moz.build b/widget/dinoforge/moz.build
+new file mode 100644
+index 000000000000..777777777777
+--- /dev/null
++++ b/widget/dinoforge/moz.build
+@@ -0,0 +1,26 @@
++# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
++# vim: set filetype=python:
++# DinoForgeOS native Gecko widget & epoll/eventfd AppShell build rules.
++
++EXPORTS.mozilla.widget.dinoforge += [
++    "nsDinoforgeAppShell.h",
++    "nsDinoforgeWidget.h",
++]
++
++UNIFIED_SOURCES += [
++    "nsDinoforgeAppShell.cpp",
++    "nsDinoforgeWidget.cpp",
++]
++
++LOCAL_INCLUDES += [
++    "/gfx/wr/webrender-loom/include",
++    "/widget",
++]
++
++CXXFLAGS += [
++    "-std=c++20",
++]
++
++FINAL_LIBRARY = "xul"
+-- 
+2.47.0
