@@ -1004,3 +1004,96 @@ fn active_target_is_r8_distinguishes_alpha_masks_from_color_targets() {
     dev.begin_render_pass(RenderTargetId(0), None);
     assert!(!dev.active_target_is_r8());
 }
+
+#[test]
+fn opaque_front_to_back_depth_test_prevents_background_overwrite() {
+    let mut dev = LoomDevice::new(64, 64, LoomTargetIsa::AmdRdna35);
+    dev.compile_all_programs().unwrap();
+
+    let tile_tex = dev.alloc_texture_atlas(64, 64, TextureFormat::Bgra8);
+    dev.register_fbo_target(30, tile_tex, 64, 64);
+
+    let bg_navy = bgra8(12, 21, 40, 255);
+    let fg_white = bgra8(255, 255, 255, 255);
+    let badge_red = bgra8(220, 40, 40, 255);
+
+    dev.begin_frame();
+    dev.begin_render_pass(RenderTargetId(30), Some(0));
+    dev.push_active_command(DisplayCommand::DepthClear { x: 0, y: 0, w: 64, h: 64 });
+    // WebRender opaque pass runs front-to-back (.rev()): high z_id foreground drawn FIRST.
+    dev.push_active_command(DisplayCommand::SetDepthMode {
+        test: true,
+        write: true,
+        always: false,
+        color_write: true,
+    });
+    dev.push_active_command(DisplayCommand::SetPrimitiveZ { z_id: 10 });
+    dev.submit_command(
+        ShaderKind::PsQuad,
+        DisplayCommand::SolidRect {
+            x: 8,
+            y: 8,
+            w: 24,
+            h: 24,
+            bgra: fg_white,
+        },
+    );
+    // Low z_id background drawn SECOND must NOT overwrite foreground opaque panel.
+    dev.push_active_command(DisplayCommand::SetPrimitiveZ { z_id: 1 });
+    dev.submit_command(
+        ShaderKind::PsQuad,
+        DisplayCommand::SolidRect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+            bgra: bg_navy,
+        },
+    );
+    // Alpha pass disables depth_write while keeping depth_test: z_id=12 draws on top of fg_white,
+    // while z_id=5 is occluded behind fg_white.
+    dev.push_active_command(DisplayCommand::SetDepthMode {
+        test: true,
+        write: false,
+        always: false,
+        color_write: true,
+    });
+    dev.push_active_command(DisplayCommand::SetPrimitiveZ { z_id: 12 });
+    dev.submit_command(
+        ShaderKind::BrushSolid,
+        DisplayCommand::SolidRect {
+            x: 12,
+            y: 12,
+            w: 6,
+            h: 6,
+            bgra: badge_red,
+        },
+    );
+    dev.push_active_command(DisplayCommand::SetPrimitiveZ { z_id: 5 });
+    dev.submit_command(
+        ShaderKind::BrushSolid,
+        DisplayCommand::SolidRect {
+            x: 20,
+            y: 20,
+            w: 6,
+            h: 6,
+            bgra: badge_red,
+        },
+    );
+    dev.end_render_pass();
+    dev.end_frame_and_present(None, 64);
+
+    let (_, _, px) = dev
+        .texture(tile_tex)
+        .unwrap()
+        .extract_sub_rect_bgra8(0, 0, 64, 64)
+        .unwrap();
+    // Outside panel is bg_navy
+    assert_eq!(px[2 * 64 + 2], bg_navy);
+    // Inside panel stays fg_white (never wiped out by z_id=1!)
+    assert_eq!(px[10 * 64 + 10], fg_white);
+    // Alpha z_id=12 draws on top of z_id=10
+    assert_eq!(px[14 * 64 + 14], badge_red);
+    // Alpha z_id=5 is occluded behind z_id=10
+    assert_eq!(px[22 * 64 + 22], fg_white);
+}

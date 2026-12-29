@@ -420,7 +420,7 @@ pub struct LoomGpuDrawPacket {
 const _: () = assert!(core::mem::size_of::<LoomGpuDrawPacket>() == 64);
 
 /// Recorded render-target pass bound during a WebRender frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderTargetPass {
     pub target_id: RenderTargetId,
     pub texture_id: LoomTextureId,
@@ -1034,6 +1034,11 @@ impl LoomDevice {
             DisplayCommand::DestOutMask { dst_x, dst_y, dst_w, dst_h, src_w, src_h, .. } => {
                 (*dst_x, *dst_y, *dst_w, *dst_h, *src_w, *src_h)
             }
+            DisplayCommand::SetDepthMode { test, write, always, color_write } => {
+                (0, 0, 0, 0, (*test as u32) | ((*write as u32) << 1) | ((*always as u32) << 2) | ((*color_write as u32) << 3), 0)
+            }
+            DisplayCommand::SetPrimitiveZ { z_id } => (0, 0, 0, 0, *z_id as u32, 0),
+            DisplayCommand::DepthClear { x, y, w, h } => (*x, *y, *w, *h, 0, 0),
             DisplayCommand::LoomDraw(_) => unreachable!(),
         };
 

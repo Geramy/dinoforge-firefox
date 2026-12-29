@@ -48,7 +48,7 @@ new file mode 100644
 index 0000000000..0000000000
 --- /dev/null
 +++ b/gfx/wr/webrender/src/device/loom_device.rs
-@@ -0,0 +1,3870 @@
+@@ -0,0 +1,3988 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -774,6 +774,10 @@ index 0000000000..0000000000
 +    current_texture_size: Cell<DeviceSize>,
 +    current_blend_mode: u32,
 +    blend_enabled: bool,
++    depth_test: Cell<bool>,
++    depth_write: Cell<bool>,
++    depth_always: Cell<bool>,
++    color_write: Cell<bool>,
 +    fbo_to_loom_tex: FastHashMap<u32, LoomTextureId>,
 +    gl_id_to_loom_tex: FastHashMap<u32, LoomTextureId>,
 +    vbo_bytes: FastHashMap<u32, Vec<u8>>,
@@ -873,6 +877,10 @@ index 0000000000..0000000000
 +            current_texture_size: Cell::new(DeviceSize::new(0.0, 0.0)),
 +            current_blend_mode: 0,
 +            blend_enabled: false,
++            depth_test: Cell::new(false),
++            depth_write: Cell::new(false),
++            depth_always: Cell::new(false),
++            color_write: Cell::new(true),
 +            fbo_to_loom_tex: FastHashMap::default(),
 +            gl_id_to_loom_tex: FastHashMap::default(),
 +            vbo_bytes: FastHashMap::default(),
@@ -1007,6 +1015,10 @@ index 0000000000..0000000000
 +        self.current_texture_size.set(DeviceSize::new(0.0, 0.0));
 +        self.current_blend_mode = 0;
 +        self.blend_enabled = false;
++        self.depth_test.set(false);
++        self.depth_write.set(false);
++        self.depth_always.set(false);
++        self.color_write.set(true);
 +    }
 +
 +    pub fn begin_frame(&mut self) -> GpuFrameId {
@@ -1269,9 +1281,32 @@ index 0000000000..0000000000
 +    pub fn clear_target(
 +        &mut self,
 +        color: Option<[f32; 4]>,
-+        _depth: Option<f32>,
++        depth: Option<f32>,
 +        rect: Option<FramebufferIntRect>,
 +    ) {
++        let clip_rect = rect.or(self.active_scissor);
++        if depth.is_some() {
++            if let Some(sc) = clip_rect {
++                let w = sc.width().max(0) as u32;
++                let h = sc.height().max(0) as u32;
++                if w > 0 && h > 0 {
++                    self.loom.push_active_command(DisplayCommand::DepthClear {
++                        x: sc.min.x,
++                        y: sc.min.y,
++                        w,
++                        h,
++                    });
++                }
++            } else {
++                let dims = self.bound_draw_target.dimensions();
++                self.loom.push_active_command(DisplayCommand::DepthClear {
++                    x: 0,
++                    y: 0,
++                    w: dims.width.max(1) as u32,
++                    h: dims.height.max(1) as u32,
++                });
++            }
++        }
 +        if let Some([r, g, b, a]) = color {
 +            let packed = bgra8(
 +                (r.clamp(0.0, 1.0) * 255.0) as u8,
@@ -1279,7 +1314,6 @@ index 0000000000..0000000000
 +                (b.clamp(0.0, 1.0) * 255.0) as u8,
 +                (a.clamp(0.0, 1.0) * 255.0) as u8,
 +            );
-+            let clip_rect = rect.or(self.active_scissor);
 +            if let Some(sc) = clip_rect {
 +                let w = sc.width().max(0) as u32;
 +                let h = sc.height().max(0) as u32;
@@ -1907,6 +1941,12 @@ index 0000000000..0000000000
 +            } else {
 +                false
 +            };
++            self.loom.push_active_command(DisplayCommand::SetDepthMode {
++                test: self.depth_test.get(),
++                write: self.depth_write.get(),
++                always: self.depth_always.get(),
++                color_write: self.color_write.get(),
++            });
 +            for cmd in cmds {
 +                self.loom.push_active_command(cmd);
 +            }
@@ -2117,15 +2157,25 @@ index 0000000000..0000000000
 +            }
 +        }
 +        #[inline]
-+        fn crop_uv_to_rect_quad(
++        fn crop_uv_to_rect_quad_and_drect(
 +            uv: [f32; 4],
 +            full_rect: [f32; 4],
 +            clipped_rect: [f32; 4],
 +            quad: Option<([f32; 4], [f32; 4], [f32; 4], [f32; 4])>,
-+        ) -> [f32; 4] {
++            drect_unclamped: [f32; 4],
++        ) -> Option<([f32; 4], [f32; 4])> {
 +            let Some((tl, tr, bl, br)) = quad else {
-+                return crop_uv_to_rect(uv, full_rect, clipped_rect);
++                return Some((crop_uv_to_rect(uv, full_rect, clipped_rect), drect_unclamped));
 +            };
++            let pts = [tl, tr, bl, br];
++            let valid_quad = pts
++                .iter()
++                .all(|p| p.iter().all(|v| v.is_finite()) && p[3] > 1e-4 && p[0].abs() < 100.0 && p[1].abs() < 100.0)
++                && (tr[0] - tl[0]) >= -1e-4
++                && (bl[1] - tl[1]) >= -1e-4;
++            if !valid_quad {
++                return Some((crop_uv_to_rect(uv, full_rect, clipped_rect), drect_unclamped));
++            }
 +            let fw = full_rect[2] - full_rect[0];
 +            let fh = full_rect[3] - full_rect[1];
 +            let (tx0, tx1) = if fw.abs() > 1e-4 {
@@ -2148,16 +2198,42 @@ index 0000000000..0000000000
 +                eval_image_quad_uv(tl, tr, bl, br, tx0, ty0),
 +                eval_image_quad_uv(tl, tr, bl, br, tx1, ty1),
 +            ) else {
-+                return crop_uv_to_rect(uv, full_rect, clipped_rect);
++                return Some((crop_uv_to_rect(uv, full_rect, clipped_rect), drect_unclamped));
 +            };
++            let qx_min = q0[0].min(q1[0]);
++            let qx_max = q0[0].max(q1[0]);
++            let qy_min = q0[1].min(q1[1]);
++            let qy_max = q0[1].max(q1[1]);
++            let cqx0 = qx_min.max(0.0);
++            let cqx1 = qx_max.min(1.0);
++            let cqy0 = qy_min.max(0.0);
++            let cqy1 = qy_max.min(1.0);
++            if cqx1 <= cqx0 + 1e-4 || cqy1 <= cqy0 + 1e-4 {
++                return None;
++            }
++            let fx0 = ((cqx0 - qx_min) / (qx_max - qx_min).max(1e-6)).clamp(0.0, 1.0);
++            let fx1 = ((cqx1 - qx_min) / (qx_max - qx_min).max(1e-6)).clamp(0.0, 1.0);
++            let fy0 = ((cqy0 - qy_min) / (qy_max - qy_min).max(1e-6)).clamp(0.0, 1.0);
++            let fy1 = ((cqy1 - qy_min) / (qy_max - qy_min).max(1e-6)).clamp(0.0, 1.0);
++            let dw = drect_unclamped[2] - drect_unclamped[0];
++            let dh = drect_unclamped[3] - drect_unclamped[1];
++            let drect_adj = [
++                drect_unclamped[0] + dw * fx0,
++                drect_unclamped[1] + dh * fy0,
++                drect_unclamped[0] + dw * fx1,
++                drect_unclamped[1] + dh * fy1,
++            ];
 +            let uw = uv[2] - uv[0];
 +            let uh = uv[3] - uv[1];
-+            [
-+                uv[0] + uw * q0[0],
-+                uv[1] + uh * q0[1],
-+                uv[0] + uw * q1[0],
-+                uv[1] + uh * q1[1],
-+            ]
++            Some((
++                [
++                    uv[0] + uw * cqx0,
++                    uv[1] + uh * cqy0,
++                    uv[0] + uw * cqx1,
++                    uv[1] + uh * cqy1,
++                ],
++                drect_adj,
++            ))
 +        }
 +        #[inline]
 +        fn transform_local_rect(
@@ -2311,6 +2387,9 @@ index 0000000000..0000000000
 +                    read_f32(inst_bytes, o + 24),
 +                    read_f32(inst_bytes, o + 28),
 +                ];
++                if self.depth_write.get() {
++                    cmds.push(DisplayCommand::DepthClear { x, y, w, h });
++                }
 +                cmds.push(DisplayCommand::ClipPush { x, y, w, h });
 +                cmds.push(DisplayCommand::Clear {
 +                    bgra: pack_premul_bgra(c),
@@ -2618,6 +2697,7 @@ index 0000000000..0000000000
 +                        }
 +                    }
 +                }
++                cmds.push(DisplayCommand::SetPrimitiveZ { z_id: hdr_i[1] });
 +                let (Some(p0), Some(p1)) = (fetch_uv(prim_f, 1), fetch_uv(prim_f + 1, 1)) else {
 +                    continue;
 +                };
@@ -2785,6 +2865,7 @@ index 0000000000..0000000000
 +                        }
 +                    }
 +                }
++                cmds.push(DisplayCommand::SetPrimitiveZ { z_id: hdr_i[1] });
 +                let Some(p_uv0) = fetch_uv(prim_f, 1) else {
 +                    continue;
 +                };
@@ -3094,6 +3175,7 @@ index 0000000000..0000000000
 +                let o = i * STRIDE;
 +                let prim_addr = read_i32(inst_bytes, o);
 +                let poly_addr = read_i32(inst_bytes, o + 4);
++                let poly_z = read_i32(inst_bytes, o + 8);
 +                let task_addr = read_i32(inst_bytes, o + 12);
 +                let (Some(_phf_uv), Some(phi_uv), Some(t_uv), Some(g_uv)) = (
 +                    fetch_uv(prim_addr, 2),
@@ -3141,6 +3223,7 @@ index 0000000000..0000000000
 +                else {
 +                    continue;
 +                };
++                cmds.push(DisplayCommand::SetPrimitiveZ { z_id: poly_z });
 +                if let Some(uv) = fetch_uv(phi1[0], 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)) {
 +                    let uv_cropped = crop_uv_to_rect(uv, drect_unclamped, drect);
 +                    if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
@@ -3231,6 +3314,7 @@ index 0000000000..0000000000
 +            ) else {
 +                continue;
 +            };
++            cmds.push(DisplayCommand::SetPrimitiveZ { z_id: phi0[0] });
 +
 +            if wr_name == "ps_text_run" || wr_name == "debug_font" {
 +                let Some(gc) = gpu_cache else { continue };
@@ -3490,17 +3574,7 @@ index 0000000000..0000000000
 +                            } else {
 +                                local_rect
 +                            };
-+                            let quad_extra = if phi1[1] == 1 {
-+                                fetch_uv(res_addr + 2, 1)
-+                                    .and_then(|u| gc.fetch_vec4_f32(u.0, u.1))
-+                                    .zip(fetch_uv(res_addr + 3, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
-+                                    .zip(fetch_uv(res_addr + 4, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
-+                                    .zip(fetch_uv(res_addr + 5, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
-+                                    .map(|(((tl, tr), bl), br)| (tl, tr, bl, br))
-+                            } else {
-+                                None
-+                            };
-+                            let uv_local = crop_uv_to_rect_quad(uv, uv_base_rect, prim_local, quad_extra);
++                            let uv_local = crop_uv_to_rect(uv, uv_base_rect, prim_local);
 +                            let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
 +                            if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
 +                                uv_cropped[0].round() as i32,
@@ -3561,8 +3635,23 @@ index 0000000000..0000000000
 +                                .zip(fetch_uv(phi1[0] + 4, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
 +                                .zip(fetch_uv(phi1[0] + 5, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
 +                                .map(|(((tl, tr), bl), br)| (tl, tr, bl, br));
-+                            let uv_local = crop_uv_to_rect_quad(uv, local_rect, prim_local, quad_extra);
-+                            let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                            let Some((uv_local, drect_quad_unclamped)) = crop_uv_to_rect_quad_and_drect(
++                                uv,
++                                local_rect,
++                                prim_local,
++                                quad_extra,
++                                drect_unclamped,
++                            ) else {
++                                continue;
++                            };
++                            let drect_q = clamp_rect_to(drect_quad_unclamped, task0);
++                            let Some((qx, qy, qw, qh)) =
++                                rect_from_min_max(drect_q[0], drect_q[1], drect_q[2], drect_q[3])
++                            else {
++                                continue;
++                            };
++                            let uv_cropped =
++                                crop_uv_to_rect(uv_local, drect_quad_unclamped, drect_q);
 +                            if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
 +                                uv_cropped[0].round() as i32,
 +                                uv_cropped[1].round() as i32,
@@ -3571,10 +3660,10 @@ index 0000000000..0000000000
 +                                self.bound_swizzles[0] == 1,
 +                            ) {
 +                                cmds.push(DisplayCommand::TexturedRect {
-+                                    dst_x: x,
-+                                    dst_y: y,
-+                                    dst_w: w,
-+                                    dst_h: h,
++                                    dst_x: qx,
++                                    dst_y: qy,
++                                    dst_w: qw,
++                                    dst_h: qh,
 +                                    src_w: sw,
 +                                    src_h: sh,
 +                                    flip_x: false,
@@ -3599,8 +3688,23 @@ index 0000000000..0000000000
 +                                .zip(fetch_uv(res_addr + 4, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
 +                                .zip(fetch_uv(res_addr + 5, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
 +                                .map(|(((tl, tr), bl), br)| (tl, tr, bl, br));
-+                            let uv_local = crop_uv_to_rect_quad(uv, local_rect, prim_local, quad_extra);
-+                            let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                            let Some((uv_local, drect_quad_unclamped)) = crop_uv_to_rect_quad_and_drect(
++                                uv,
++                                local_rect,
++                                prim_local,
++                                quad_extra,
++                                drect_unclamped,
++                            ) else {
++                                continue;
++                            };
++                            let drect_q = clamp_rect_to(drect_quad_unclamped, task0);
++                            let Some((qx, qy, qw, qh)) =
++                                rect_from_min_max(drect_q[0], drect_q[1], drect_q[2], drect_q[3])
++                            else {
++                                continue;
++                            };
++                            let uv_cropped =
++                                crop_uv_to_rect(uv_local, drect_quad_unclamped, drect_q);
 +                            if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
 +                                uv_cropped[0].round() as i32,
 +                                uv_cropped[1].round() as i32,
@@ -3609,10 +3713,10 @@ index 0000000000..0000000000
 +                                self.bound_swizzles[0] == 1,
 +                            ) {
 +                                cmds.push(DisplayCommand::TexturedRect {
-+                                    dst_x: x,
-+                                    dst_y: y,
-+                                    dst_w: w,
-+                                    dst_h: h,
++                                    dst_x: qx,
++                                    dst_y: qy,
++                                    dst_w: qw,
++                                    dst_h: qh,
 +                                    src_w: sw,
 +                                    src_h: sh,
 +                                    flip_x: false,
@@ -3660,10 +3764,20 @@ index 0000000000..0000000000
 +        Some(cmds)
 +    }
 +
-+    pub fn enable_depth(&self, _depth_fn: DepthFunction) {}
-+    pub fn disable_depth(&self) {}
-+    pub fn enable_depth_write(&self) {}
-+    pub fn disable_depth_write(&self) {}
++    pub fn enable_depth(&self, depth_fn: DepthFunction) {
++        self.depth_test.set(true);
++        self.depth_always.set(matches!(depth_fn, DepthFunction::Always));
++    }
++    pub fn disable_depth(&self) {
++        self.depth_test.set(false);
++        self.depth_always.set(false);
++    }
++    pub fn enable_depth_write(&self) {
++        self.depth_write.set(true);
++    }
++    pub fn disable_depth_write(&self) {
++        self.depth_write.set(false);
++    }
 +    pub fn disable_stencil(&self) {}
 +
 +    pub fn set_scissor_rect(&mut self, rect: FramebufferIntRect) {
@@ -3675,8 +3789,12 @@ index 0000000000..0000000000
 +        self.active_scissor = None;
 +    }
 +
-+    pub fn enable_color_write(&self) {}
-+    pub fn disable_color_write(&self) {}
++    pub fn enable_color_write(&self) {
++        self.color_write.set(true);
++    }
++    pub fn disable_color_write(&self) {
++        self.color_write.set(false);
++    }
 +    pub fn set_blend(&mut self, enable: bool) {
 +        self.blend_enabled = enable;
 +        if !enable {
