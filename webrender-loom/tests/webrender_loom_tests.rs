@@ -1097,3 +1097,75 @@ fn opaque_front_to_back_depth_test_prevents_background_overwrite() {
     // Alpha z_id=5 is occluded behind z_id=10
     assert_eq!(px[22 * 64 + 22], fg_white);
 }
+
+#[test]
+fn test_screen_space_subrect_blit_preserves_1_to_1_rows_without_stretch() {
+    let mut dev = LoomDevice::new(64, 64, LoomTargetIsa::CpuTileFallback);
+    dev.compile_all_programs().unwrap();
+    // Offscreen RenderTask atlas texture (64x64) with distinct single-pixel horizontal stripes
+    // at y=4, y=24, y=44 (simulating crisp 1:1 lines inside a clipped offscreen Picture Blit).
+    let src_tex = dev.alloc_texture_atlas(64, 64, TextureFormat::Bgra8);
+    {
+        let tex = dev.texture_mut(src_tex).unwrap();
+        let bg = bgra8(0x1F, 0x1F, 0x1F, 0xFF);
+        tex.pixels.fill(bg);
+        let white = bgra8(0xCC, 0xCC, 0xCC, 0xFF);
+        for &row in &[4usize, 24, 44] {
+            for x in 8..20 {
+                tex.pixels[row * 64 + x] = white;
+            }
+        }
+    }
+
+    let (sw, sh, sub_pixels) = dev
+        .texture(src_tex)
+        .unwrap()
+        .extract_sub_rect_edge_clamped_bgra8_swizzled(0, 0, 48, 48, false)
+        .unwrap();
+    assert_eq!((sw, sh), (48, 48));
+
+    dev.begin_frame();
+    dev.push_active_command(DisplayCommand::TexturedRect {
+        dst_x: 0,
+        dst_y: 0,
+        dst_w: 48,
+        dst_h: 48,
+        src_w: sw,
+        src_h: sh,
+        flip_x: false,
+        flip_y: false,
+        tint_bgra: 0xFFFF_FFFF,
+        premultiplied: true,
+        blend: false,
+        pixels: sub_pixels,
+    });
+    dev.end_frame_and_present(None, 64);
+
+    let out = dev.swapchain_pixels();
+    // Each 1px horizontal stripe must stay exactly 1px tall at y=4, 24, 44 (no vertical stretch).
+    assert_eq!(out[3 * 64 + 10], bgra8(0x1F, 0x1F, 0x1F, 0xFF));
+    assert_eq!(out[4 * 64 + 10], bgra8(0xCC, 0xCC, 0xCC, 0xFF));
+    assert_eq!(out[5 * 64 + 10], bgra8(0x1F, 0x1F, 0x1F, 0xFF));
+    assert_eq!(out[24 * 64 + 10], bgra8(0xCC, 0xCC, 0xCC, 0xFF));
+    assert_eq!(out[44 * 64 + 10], bgra8(0xCC, 0xCC, 0xCC, 0xFF));
+}
+
+#[test]
+fn extract_sub_rect_rejects_extreme_i32_bounds() {
+    let mut dev = LoomDevice::new(64, 64, LoomTargetIsa::CpuTileFallback);
+    let tex_id = dev.alloc_texture_atlas(16, 16, TextureFormat::Bgra8);
+    let tex = dev.texture(tex_id).unwrap();
+
+    // Extreme i32 bounds (e.g., f32::INFINITY.round() as i32 == i32::MAX or i32::MIN)
+    // must return None without OOM or integer overflow.
+    assert!(tex.extract_sub_rect_edge_clamped_bgra8_swizzled(0, 0, i32::MAX, 16, false).is_none());
+    assert!(tex.extract_sub_rect_edge_clamped_bgra8_swizzled(0, 0, 16, i32::MAX, false).is_none());
+    assert!(tex.extract_sub_rect_edge_clamped_bgra8_swizzled(i32::MIN, 0, 16, 16, false).is_none());
+    assert!(tex.extract_sub_rect_edge_clamped_bgra8_swizzled(i32::MIN, i32::MIN, i32::MAX, i32::MAX, false).is_none());
+    // Both dimensions within MAX_SUBRECT_DIM (16384) yet exceeding 64M pixel budget (e.g. 16384 x 8192)
+    // must also be rejected cleanly.
+    assert!(tex.extract_sub_rect_edge_clamped_bgra8_swizzled(0, 0, 16_384, 8_192, false).is_none());
+    // Near i32::MAX with small bounded span (must not overflow min_x + rx).
+    let small = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(i32::MAX - 4, 0, i32::MAX, 4, false);
+    assert_eq!(small.map(|(w, h, p)| (w, h, p.len())), Some((4, 4, 16)));
+}

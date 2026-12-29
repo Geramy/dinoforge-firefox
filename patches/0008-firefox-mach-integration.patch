@@ -995,8 +995,8 @@ diff --git a/gfx/webrender_bindings/RendererOGL.cpp b/gfx/webrender_bindings/Ren
 @@ -7,7 +7,9 @@
  #include "RendererOGL.h"
  
- #include "base/task.h"
 +#include <algorithm>
+ #include "base/task.h"
  #include "GLContext.h"
 +#include "mozilla/gfx/2D.h"
  #include "mozilla/gfx/Logging.h"
@@ -4685,7 +4685,7 @@ index a79a973461..8a5e67b906 100644
  
      SidebarController.init();
  
-@@ -303,6 +306,201 @@ var gBrowserInit = {
+@@ -303,6 +306,291 @@ var gBrowserInit = {
      this._loadHandled = true;
    },
  
@@ -4854,34 +4854,124 @@ index a79a973461..8a5e67b906 100644
 +            return;
 +          }
 +          const title = (doc?.title || "").replace(/[\r\n]+/g, " ");
++          const msg = `FIREFOX_E2E_PAINTED uri=${uri} title=${title}`;
++          dump(`${msg}\n`);
++          console.error(msg);
++        } catch (e) {
++          const msg = `FIREFOX_E2E_FAIL uri=${uri} err=${e}`;
++          dump(`${msg}\n`);
++          console.error(msg);
++        }
++      };
++      waitAndEmit();
++    };
++    const triggerRemoteCheck = (browser, uri, status = 0) => {
++      if (!uri || uri === "about:blank" || uri === this._dinoforgeE2ELastRemoteUri) {
++        return;
++      }
++      if (
++        uri.startsWith("about:neterror") ||
++        uri.startsWith("about:certerror") ||
++        uri.startsWith("about:blocked")
++      ) {
++        this._dinoforgeE2ELastRemoteUri = uri;
++        window.requestAnimationFrame(() => {
++          window.requestAnimationFrame(() => {
++            const msg = `FIREFOX_E2E_FAIL uri=${uri} status=${status}`;
++            dump(`${msg}\n`);
++            console.error(msg);
++          });
++        });
++        return;
++      }
++      if (
++        !uri.startsWith("http://") &&
++        !uri.startsWith("https://") &&
++        !uri.startsWith("file://") &&
++        !uri.startsWith("data:text/html")
++      ) {
++        return;
++      }
++      this._dinoforgeE2ELastRemoteUri = uri;
++      const seq = ++this._dinoforgeE2ENavSeq;
++      const waitRemoteAndEmit = async () => {
++        try {
++          for (let pf = 0; pf < 600; pf++) {
++            if (seq !== this._dinoforgeE2ENavSeq || window.closed) {
++              return;
++            }
++            const loading = Boolean(browser?.webProgress?.isLoadingDocument);
++            const winPending = Boolean(window.windowUtils?.isMozAfterPaintPending);
++            const hasTitle = (browser?.contentTitle || "").trim().length > 0;
++            if (!loading && !winPending && (hasTitle ? pf >= 8 : pf >= 24)) {
++              break;
++            }
++            await new Promise(resolve => window.requestAnimationFrame(resolve));
++          }
++          await new Promise(resolve => window.requestAnimationFrame(resolve));
++          await new Promise(resolve => window.requestAnimationFrame(resolve));
++          await new Promise(resolve => window.requestAnimationFrame(resolve));
++          if (seq !== this._dinoforgeE2ENavSeq || window.closed) {
++            return;
++          }
++          const title = (browser?.contentTitle || "").replace(/[\r\n]+/g, " ");
 +          dump(`FIREFOX_E2E_PAINTED uri=${uri} title=${title}\n`);
 +        } catch (e) {
 +          dump(`FIREFOX_E2E_FAIL uri=${uri} err=${e}\n`);
 +        }
 +      };
-+      waitAndEmit();
++      waitRemoteAndEmit();
 +    };
 +    this._dinoforgeE2EProgressListener = {
-+      QueryInterface: ChromeUtils.generateQI([
-+        "nsIWebProgressListener",
-+        "nsISupportsWeakReference",
-+      ]),
-+      onLocationChange: (aWebProgress, aRequest, aLocation, aFlags) => {
-+        if (aWebProgress.isTopLevel && aWebProgress.DOMWindow) {
++      onLocationChange: (aBrowser, aWebProgress, aRequest, aLocation, aFlags) => {
++        if (!aWebProgress.isTopLevel || aBrowser !== gBrowser.selectedBrowser) {
++          return;
++        }
++        if (aWebProgress.DOMWindow) {
 +          triggerCheck(aWebProgress.DOMWindow, 0);
++        } else {
++          const uri = aLocation?.spec || aBrowser?.currentURI?.spec || "";
++          triggerRemoteCheck(aBrowser, uri, 0);
 +        }
 +      },
-+      onStateChange: (aWebProgress, aRequest, aStateFlags, aStatus) => {
++      onStateChange: (aBrowser, aWebProgress, aRequest, aStateFlags, aStatus) => {
 +        if (
 +          (aStateFlags & Ci.nsIWebProgressListener.STATE_STOP) !== 0 &&
 +          aWebProgress.isTopLevel &&
-+          aWebProgress.DOMWindow
++          aBrowser === gBrowser.selectedBrowser
 +        ) {
-+          triggerCheck(aWebProgress.DOMWindow, aStatus);
++          if (aWebProgress.DOMWindow) {
++            triggerCheck(aWebProgress.DOMWindow, aStatus);
++          } else {
++            let uri = aBrowser?.currentURI?.spec || "";
++            if ((!uri || uri === "about:blank") && aRequest) {
++              try {
++                uri = aRequest.QueryInterface(Ci.nsIChannel).URI?.spec || uri;
++              } catch {}
++            }
++            triggerRemoteCheck(aBrowser, uri, aStatus);
++          }
 +        }
 +      },
 +    };
-+    gBrowser.addProgressListener(this._dinoforgeE2EProgressListener);
++    gBrowser.addTabsProgressListener(this._dinoforgeE2EProgressListener);
++    const checkBrowserState = () => {
++      const b = gBrowser.selectedBrowser;
++      const uri = b?.currentURI?.spec || "";
++      if (!uri || uri === "about:blank") {
++        return;
++      }
++      if (b.isRemoteBrowser) {
++        if (!b.webProgress?.isLoadingDocument || (b.contentTitle || "").trim().length > 0) {
++          triggerRemoteCheck(b, uri, 0);
++        }
++      } else if (!b.webProgress?.isLoadingDocument && b.contentWindow) {
++        triggerCheck(b.contentWindow, 0);
++      }
++    };
++    window.addEventListener("MozAfterPaint", checkBrowserState);
++    gBrowser.tabpanels?.addEventListener("DOMTitleChanged", checkBrowserState);
++    checkBrowserState();
 +  },
 +
    _cancelDelayedStartup() {

@@ -273,7 +273,7 @@ function verifyLoomWebRender() {
 
 
 def write_local_e2e_html(rootfs_dir: Path) -> Path:
-    html_path = rootfs_dir / "usr" / "share" / "dinoforge-e2e.html"
+    html_path = rootfs_dir / "apps" / "firefox" / "dinoforge-e2e.html"
     html_path.parent.mkdir(parents=True, exist_ok=True)
     html_path.write_text(LOCAL_E2E_HTML, encoding="utf-8")
     return html_path
@@ -316,7 +316,7 @@ def stage_work_dir(
         write_local_e2e_html(rootfs_dir)
     prefs_file = rootfs_dir / "apps" / "firefox" / "browser" / "defaults" / "preferences" / "zzz-dinoforge.js"
     txt = prefs_file.read_text(encoding="utf-8")
-    effective_url = url_override or ("file:///usr/share/dinoforge-e2e.html" if local_mode else None)
+    effective_url = url_override or ("file:///apps/firefox/dinoforge-e2e.html" if local_mode else None)
     if effective_url:
         txt = txt.replace(
             'pref("browser.startup.homepage", "https://example.com");',

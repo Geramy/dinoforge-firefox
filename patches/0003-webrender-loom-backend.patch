@@ -48,7 +48,7 @@ new file mode 100644
 index 0000000000..0000000000
 --- /dev/null
 +++ b/gfx/wr/webrender/src/device/loom_device.rs
-@@ -0,0 +1,3988 @@
+@@ -0,0 +1,4038 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -2168,11 +2168,25 @@ index 0000000000..0000000000
 +                return Some((crop_uv_to_rect(uv, full_rect, clipped_rect), drect_unclamped));
 +            };
 +            let pts = [tl, tr, bl, br];
++            let planar_scale = (tr[0] - tl[0]).abs().max((bl[1] - tl[1]).abs()).max(1.0);
++            let planar_tol = 0.02 * planar_scale;
++            let planar_ok = !pts.iter().all(|p| (p[3] - tl[3]).abs() < 1e-3)
++                || (((tl[0] + br[0]) - (tr[0] + bl[0])).abs() <= planar_tol
++                    && ((tl[1] + br[1]) - (tr[1] + bl[1])).abs() <= planar_tol);
 +            let valid_quad = pts
 +                .iter()
-+                .all(|p| p.iter().all(|v| v.is_finite()) && p[3] > 1e-4 && p[0].abs() < 100.0 && p[1].abs() < 100.0)
++                .all(|p| {
++                    p.iter().all(|v| v.is_finite())
++                        && p[2].abs() < 1e-3
++                        && p[3] > 1e-4
++                        && p[3] < 1e4
++                        && p[0].abs() < 1e7
++                        && p[1].abs() < 1e7
++                })
 +                && (tr[0] - tl[0]) >= -1e-4
-+                && (bl[1] - tl[1]) >= -1e-4;
++                && (bl[1] - tl[1]) >= -1e-4
++                && ((tr[0] - tl[0]).abs() > 1e-5 || (bl[1] - tl[1]).abs() > 1e-5)
++                && planar_ok;
 +            if !valid_quad {
 +                return Some((crop_uv_to_rect(uv, full_rect, clipped_rect), drect_unclamped));
 +            }
@@ -3574,8 +3588,44 @@ index 0000000000..0000000000
 +                            } else {
 +                                local_rect
 +                            };
-+                            let uv_local = crop_uv_to_rect(uv, uv_base_rect, prim_local);
-+                            let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                            let (uv_local, drect_base, drect_eff, dst_x, dst_y, dst_w, dst_h) =
++                                if phi1[1] == 1 {
++                                    let quad_extra = fetch_uv(res_addr + 2, 1)
++                                        .and_then(|u| gc.fetch_vec4_f32(u.0, u.1))
++                                        .zip(fetch_uv(res_addr + 3, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                        .zip(fetch_uv(res_addr + 4, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                        .zip(fetch_uv(res_addr + 5, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                        .map(|(((tl, tr), bl), br)| (tl, tr, bl, br));
++                                    let Some((uv_q, drect_quad_unclamped)) =
++                                        crop_uv_to_rect_quad_and_drect(
++                                            uv,
++                                            uv_base_rect,
++                                            prim_local,
++                                            quad_extra,
++                                            drect_unclamped,
++                                        )
++                                    else {
++                                        continue;
++                                    };
++                                    let drect_q = clamp_rect_to(drect_quad_unclamped, task0);
++                                    let Some((qx, qy, qw, qh)) =
++                                        rect_from_min_max(drect_q[0], drect_q[1], drect_q[2], drect_q[3])
++                                    else {
++                                        continue;
++                                    };
++                                    (uv_q, drect_quad_unclamped, drect_q, qx, qy, qw, qh)
++                                } else {
++                                    (
++                                        crop_uv_to_rect(uv, uv_base_rect, prim_local),
++                                        drect_unclamped,
++                                        drect,
++                                        x,
++                                        y,
++                                        w,
++                                        h,
++                                    )
++                                };
++                            let uv_cropped = crop_uv_to_rect(uv_local, drect_base, drect_eff);
 +                            if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
 +                                uv_cropped[0].round() as i32,
 +                                uv_cropped[1].round() as i32,
@@ -3588,10 +3638,10 @@ index 0000000000..0000000000
 +                                    || tex.format == LoomTextureFormat::R8
 +                                {
 +                                    cmds.push(DisplayCommand::AlphaGlyphBlit {
-+                                        dst_x: x,
-+                                        dst_y: y,
-+                                        dst_w: w,
-+                                        dst_h: h,
++                                        dst_x,
++                                        dst_y,
++                                        dst_w,
++                                        dst_h,
 +                                        src_w: sw,
 +                                        src_h: sh,
 +                                        color_bgra: premul_to_straight_bgra(color),
@@ -3606,10 +3656,10 @@ index 0000000000..0000000000
 +                                        pack_premul_bgra(color)
 +                                    };
 +                                    cmds.push(DisplayCommand::TexturedRect {
-+                                        dst_x: x,
-+                                        dst_y: y,
-+                                        dst_w: w,
-+                                        dst_h: h,
++                                        dst_x,
++                                        dst_y,
++                                        dst_w,
++                                        dst_h,
 +                                        src_w: sw,
 +                                        src_h: sh,
 +                                        flip_x: false,

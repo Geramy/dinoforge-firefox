@@ -282,6 +282,9 @@ impl TextureAtlasVmo {
         }
     }
 
+    const MAX_SUBRECT_DIM: usize = 16_384;
+    const MAX_SUBRECT_PIXELS: usize = 64 * 1024 * 1024;
+
     pub fn extract_sub_rect_bgra8_swizzled(
         &self,
         x0: i32,
@@ -299,10 +302,18 @@ impl TextureAtlasVmo {
         let sy1 = y0.max(y1).clamp(0, self.height as i32) as u32;
         let rw = sx1.saturating_sub(sx0);
         let rh = sy1.saturating_sub(sy0);
-        if rw == 0 || rh == 0 {
+        if rw == 0
+            || rh == 0
+            || (rw as usize) > Self::MAX_SUBRECT_DIM
+            || (rh as usize) > Self::MAX_SUBRECT_DIM
+        {
             return None;
         }
-        let mut out = Vec::with_capacity((rw as usize).saturating_mul(rh as usize));
+        let pixel_count = (rw as usize).checked_mul(rh as usize)?;
+        if pixel_count > Self::MAX_SUBRECT_PIXELS {
+            return None;
+        }
+        let mut out = Vec::with_capacity(pixel_count);
         let dw = self.width as usize;
         for row in sy0..sy1 {
             let base = (row as usize) * dw + (sx0 as usize);
@@ -341,28 +352,44 @@ impl TextureAtlasVmo {
         if self.width == 0 || self.height == 0 || self.format == TextureFormat::Rgba32F {
             return None;
         }
-        let min_x = x0.min(x1);
-        let max_x = x0.max(x1);
-        let min_y = y0.min(y1);
-        let max_y = y0.max(y1);
-        let rw = max_x.saturating_sub(min_x);
-        let rh = max_y.saturating_sub(min_y);
-        if rw <= 0 || rh <= 0 {
+        let min_x = x0.min(x1) as i64;
+        let max_x = x0.max(x1) as i64;
+        let min_y = y0.min(y1) as i64;
+        let max_y = y0.max(y1) as i64;
+        let rw = max_x - min_x;
+        let rh = max_y - min_y;
+        if rw <= 0
+            || rh <= 0
+            || rw > Self::MAX_SUBRECT_DIM as i64
+            || rh > Self::MAX_SUBRECT_DIM as i64
+        {
+            return None;
+        }
+        let rw_usize = rw as usize;
+        let rh_usize = rh as usize;
+        let pixel_count = rw_usize.checked_mul(rh_usize)?;
+        if pixel_count > Self::MAX_SUBRECT_PIXELS {
             return None;
         }
         if min_x >= 0
             && min_y >= 0
-            && max_x <= self.width as i32
-            && max_y <= self.height as i32
+            && max_x <= self.width as i64
+            && max_y <= self.height as i64
         {
-            return self.extract_sub_rect_bgra8_swizzled(min_x, min_y, max_x, max_y, swap_rb);
+            return self.extract_sub_rect_bgra8_swizzled(
+                min_x as i32,
+                min_y as i32,
+                max_x as i32,
+                max_y as i32,
+                swap_rb,
+            );
         }
         let rw_u = rw as u32;
         let rh_u = rh as u32;
-        let w_max = (self.width - 1) as i32;
-        let h_max = (self.height - 1) as i32;
+        let w_max = (self.width - 1) as i64;
+        let h_max = (self.height - 1) as i64;
         let dw = self.width as usize;
-        let mut out = Vec::with_capacity((rw_u as usize).saturating_mul(rh_u as usize));
+        let mut out = Vec::with_capacity(pixel_count);
         for ry in 0..rh {
             let sy = (min_y + ry).clamp(0, h_max) as usize;
             let row_base = sy * dw;
