@@ -1,0 +1,36 @@
+// WebRender ps_quad shader in DinoForgeOS Loom IR syntax.
+// Renders anti-aliased quad primitives onto the active render target.
+module webrender.ps_quad;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_ps_quad(
+    fb: global *mut u32,
+    stride_px: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    color_bgra: u32,
+    aa_edge: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let mut cov = 255;
+        if aa_edge != 0 {
+            if lx == 0 || ly == 0 || lx + 1 == rect_w || ly + 1 == rect_h {
+                cov = 192;
+            }
+        }
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        let d = fb[py * stride_px + px];
+        let sa = (((color_bgra >> 24) & 255) * cov) / 255;
+        let inv = 255 - sa;
+        let b = (((color_bgra & 255) * sa) + ((d & 255) * inv)) / 255;
+        let g = ((((color_bgra >> 8) & 255) * sa) + (((d >> 8) & 255) * inv)) / 255;
+        let r = ((((color_bgra >> 16) & 255) * sa) + (((d >> 16) & 255) * inv)) / 255;
+        let a = sa + ((((d >> 24) & 255) * inv) / 255);
+        fb[py * stride_px + px] = b | (g << 8) | (r << 16) | (a << 24);
+    }
+}

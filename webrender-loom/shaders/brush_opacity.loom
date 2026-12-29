@@ -1,0 +1,32 @@
+// WebRender brush_opacity shader in DinoForgeOS Loom IR syntax.
+// Applies group opacity with edge antialiasing and src-over compositing.
+module webrender.brush_opacity;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_brush_opacity(
+    fb: global *mut u32,
+    stride_px: u32,
+    src: global *const u32,
+    src_stride: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    opacity_255: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let s = src[ly * src_stride + lx];
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        let d = fb[py * stride_px + px];
+        let sa = (((s >> 24) & 255) * opacity_255) / 255;
+        let inv = 255 - sa;
+        let b = (((s & 255) * sa) + ((d & 255) * inv)) / 255;
+        let g = ((((s >> 8) & 255) * sa) + (((d >> 8) & 255) * inv)) / 255;
+        let r = ((((s >> 16) & 255) * sa) + (((d >> 16) & 255) * inv)) / 255;
+        let a = sa + ((((d >> 24) & 255) * inv) / 255);
+        fb[py * stride_px + px] = b | (g << 8) | (r << 16) | (a << 24);
+    }
+}

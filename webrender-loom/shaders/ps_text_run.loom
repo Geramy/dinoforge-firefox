@@ -1,0 +1,33 @@
+// WebRender ps_text_run shader in DinoForgeOS Loom IR syntax.
+// Samples glyph alpha/coverage from the glyph atlas and composites foreground text color.
+module webrender.ps_text_run;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_ps_text_run(
+    fb: global *mut u32,
+    stride_px: u32,
+    glyph_atlas: global *const u32,
+    atlas_stride: u32,
+    dst_x: u32,
+    dst_y: u32,
+    glyph_w: u32,
+    glyph_h: u32,
+    color_bgra: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < glyph_w && ly < glyph_h {
+        let mask_px = glyph_atlas[ly * atlas_stride + lx];
+        let cov = (mask_px >> 24) & 255;
+        let sa = (((color_bgra >> 24) & 255) * cov) / 255;
+        let inv = 255 - sa;
+        let px = dst_x + lx;
+        let py = dst_y + ly;
+        let d = fb[py * stride_px + px];
+        let b = (((color_bgra & 255) * sa) + ((d & 255) * inv)) / 255;
+        let g = ((((color_bgra >> 8) & 255) * sa) + (((d >> 8) & 255) * inv)) / 255;
+        let r = ((((color_bgra >> 16) & 255) * sa) + (((d >> 16) & 255) * inv)) / 255;
+        let a = sa + ((((d >> 24) & 255) * inv) / 255);
+        fb[py * stride_px + px] = b | (g << 8) | (r << 16) | (a << 24);
+    }
+}

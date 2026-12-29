@@ -1,0 +1,48 @@
+// WebRender brush_blend shader in DinoForgeOS Loom IR syntax.
+// Evaluates WebRender color filter / component transfer ops (contrast, grayscale, invert, brightness, sepia).
+module webrender.brush_blend;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_brush_blend(
+    fb: global *mut u32,
+    stride_px: u32,
+    src: global *const u32,
+    src_stride: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    op_mode: u32,
+    amount_256: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let s = src[ly * src_stride + lx];
+        let b = s & 255;
+        let g = (s >> 8) & 255;
+        let r = (s >> 16) & 255;
+        let a = (s >> 24) & 255;
+        let mut out_b = b;
+        let mut out_g = g;
+        let mut out_r = r;
+        if op_mode == 1 {
+            let luma = (r * 77 + g * 150 + b * 29) >> 8;
+            let inv = 256 - amount_256;
+            out_b = (b * inv + luma * amount_256) >> 8;
+            out_g = (g * inv + luma * amount_256) >> 8;
+            out_r = (r * inv + luma * amount_256) >> 8;
+        } else if op_mode == 2 {
+            out_b = 255 - b;
+            out_g = 255 - g;
+            out_r = 255 - r;
+        } else {
+            out_b = @loom.min((b * amount_256) >> 8, 255);
+            out_g = @loom.min((g * amount_256) >> 8, 255);
+            out_r = @loom.min((r * amount_256) >> 8, 255);
+        }
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        fb[py * stride_px + px] = out_b | (out_g << 8) | (out_r << 16) | (a << 24);
+    }
+}

@@ -8,8 +8,20 @@ on:
 jobs:
   webrender-loom-and-gecko-bridge:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: DinoForgeOS/ports/firefox
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout DinoForgeOS (provides runtime/loom-compiler)
+        uses: actions/checkout@v4
+        with:
+          repository: Geramy/DinoForgeOS
+          path: DinoForgeOS
+
+      - name: Checkout dinoforge-firefox at ports/firefox
+        uses: actions/checkout@v4
+        with:
+          path: DinoForgeOS/ports/firefox
 
       - name: Install Clang
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -39,5 +51,8 @@ jobs:
             -lpthread -ldl -lm -o /tmp/test_firefox_port
           /tmp/test_firefox_port
 
-      - name: Validate overlay script syntax
-        run: bash -n scripts/apply-to-mozilla-central.sh
+      - name: Validate overlay & packaging script syntax
+        run: |
+          for s in scripts/*.sh; do
+            bash -n "$s"
+          done

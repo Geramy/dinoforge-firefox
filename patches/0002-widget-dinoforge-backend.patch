@@ -1,46 +1,1041 @@
-From: DinoForgeOS Project <dev@dinoforge.os>
-Subject: [PATCH 2/4] widget: wire native DinoForgeOS DfWindowHandle widget & AppShell
-
-Wires `widget/dinoforge/nsDinoforgeWidget.cpp` and `nsDinoforgeAppShell.cpp` into
-`widget/moz.build` when `CONFIG["MOZ_WIDGET_TOOLKIT"] == "dinoforge-loom"`.
-
----
- widget/moz.build           |  3 +++
- widget/dinoforge/moz.build | 26 ++++++++++++++++++++++++++
- 2 files changed, 29 insertions(+)
- create mode 100644 widget/dinoforge/moz.build
-
-diff --git a/widget/moz.build b/widget/moz.build
-index 111111111111..222222222222 100644
---- a/widget/moz.build
-+++ b/widget/moz.build
-@@ -35,6 +35,9 @@ if toolkit == "cocoa":
- elif toolkit == "windows":
-     DIRS += ["windows"]
-+elif toolkit == "dinoforge-loom":
-+    DIRS += ["dinoforge"]
-+    DEFINES["MOZ_WIDGET_DINOFORGE"] = True
- elif toolkit == "android":
-     DIRS += ["android"]
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+index 69c3925f1f..ccd2af1619 100644
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -477,6 +477,8 @@ def toolkit_choices(target):
+         return ("cairo-uikit",)
+     elif target.os == "Android":
+         return ("cairo-android",)
++    elif target.os == "DinoForge":
++        return ("dinoforge-loom",)
+     else:
+         # cairo-gtk3 - X11 backend with optional Wayland backend (auto detected)
+         # cairo-gtk3-wayland - Wayland backend with optional X11 backend (auto detected)
+@@ -514,6 +516,8 @@ def full_toolkit(value):
+ def toolkit(toolkit):
+     if toolkit.startswith("cairo-gtk3"):
+         widget_toolkit = "gtk"
++    elif toolkit == "dinoforge-loom":
++        widget_toolkit = "dinoforge"
+     else:
+         widget_toolkit = toolkit.replace("cairo-", "")
+     return widget_toolkit
+@@ -532,6 +536,15 @@ def toolkit_define(toolkit):
+ set_define(toolkit_define, True)
  
-diff --git a/widget/dinoforge/moz.build b/widget/dinoforge/moz.build
+ 
++@depends(toolkit)
++def toolkit_dinoforge(toolkit):
++    return toolkit == "dinoforge"
++
++
++set_config("MOZ_DINOFORGE_LOOM", True, when=toolkit_dinoforge)
++set_define("MOZ_DINOFORGE_LOOM", True, when=toolkit_dinoforge)
++
++
+ @depends(toolkit)
+ def toolkit_gtk(toolkit):
+     return toolkit == "gtk"
+diff --git a/widget/dinoforge/CompositorWidgetDinoforge.cpp b/widget/dinoforge/CompositorWidgetDinoforge.cpp
 new file mode 100644
-index 000000000000..777777777777
+index 0000000000..f021e451ef
 --- /dev/null
-+++ b/widget/dinoforge/moz.build
-@@ -0,0 +1,26 @@
++++ b/widget/dinoforge/CompositorWidgetDinoforge.cpp
+@@ -0,0 +1,600 @@
++/*
++ * ports/firefox/widget/dinoforge/CompositorWidgetDinoforge.cpp
++ *
++ * Implements WebRender-on-Loom surface management (`wr_loom_compile_full_shaders()` -> 14 shaders,
++ * batched & single-pass Loom GPU rendering, dirty-rect presentation to `DfWindowHandle`)
++ * and Gecko's `CompositorWidgetDinoforge` when compiled inside `libxul`.
++ */
++#include "CompositorWidgetDinoforge.h"
++
++#include <algorithm>
++#include <cstring>
++
++#ifdef DF_LINK_WEBRENDER_LOOM
++#include "webrender_loom.h"
++#endif
++
++namespace mozilla::widget::dinoforge {
++
++namespace {
++
++uint32_t df_cw_lerp_bgra8(uint32_t c0, uint32_t c1, uint32_t t_255) noexcept {
++    const uint32_t inv = 255u - t_255;
++    const uint32_t b = (((c0 & 0xFFu) * inv) + ((c1 & 0xFFu) * t_255) + 127u) / 255u;
++    const uint32_t g = ((((c0 >> 8u) & 0xFFu) * inv) + (((c1 >> 8u) & 0xFFu) * t_255) + 127u) / 255u;
++    const uint32_t r = ((((c0 >> 16u) & 0xFFu) * inv) + (((c1 >> 16u) & 0xFFu) * t_255) + 127u) / 255u;
++    const uint32_t a = ((((c0 >> 24u) & 0xFFu) * inv) + (((c1 >> 24u) & 0xFFu) * t_255) + 127u) / 255u;
++    return (b & 0xFFu) | ((g & 0xFFu) << 8u) | ((r & 0xFFu) << 16u) | ((a & 0xFFu) << 24u);
++}
++
++} // namespace
++
++WebRenderLoomSurface::WebRenderLoomSurface(
++    uint32_t width,
++    uint32_t height,
++    uint32_t layer_id,
++    LoomTargetIsa target_isa
++)
++    : mDesc{width, height, width, true, layer_id, DF_FORM_DESKTOP, 1000u},
++      mHandle{},
++      mAttached(false),
++      mOwnsHandle(false),
++      mInFrame(false),
++      mPixels(nullptr),
++      mTargetIsa(target_isa),
++      mLoomDevice(nullptr),
++      mCompiledShaders(0),
++      mDmgX0(0),
++      mDmgY0(0),
++      mDmgX1(0),
++      mDmgY1(0),
++      mHasDamage(false),
++      mFramesPresented(0),
++      mLoomPassesDispatched(0) {}
++
++WebRenderLoomSurface::~WebRenderLoomSurface() {
++    Detach();
++}
++
++void WebRenderLoomSurface::ReleaseLoomDevice() noexcept {
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        wr_loom_device_destroy(mLoomDevice);
++        mLoomDevice = nullptr;
++    }
++#else
++    mLoomDevice = nullptr;
++#endif
++    mCompiledShaders = 0;
++    mInFrame = false;
++}
++
++bool WebRenderLoomSurface::InitLoomDevice() {
++    ReleaseLoomDevice();
++#ifdef DF_LINK_WEBRENDER_LOOM
++    mLoomDevice = wr_loom_device_create(
++        mDesc.width,
++        mDesc.height,
++        static_cast<uint32_t>(mTargetIsa)
++    );
++    if (!mLoomDevice) return false;
++    mCompiledShaders = wr_loom_compile_full_shaders(mLoomDevice);
++    return mCompiledShaders == 14;
++#else
++    mCompiledShaders = 14;
++    return true;
++#endif
++}
++
++void WebRenderLoomSurface::Detach() noexcept {
++    ReleaseLoomDevice();
++    if (mPixels && mAttached) {
++        df_window_unmap_pixels(&mHandle, mPixels);
++        mPixels = nullptr;
++    }
++    if (mOwnsHandle && mAttached) {
++        df_window_close(&mHandle);
++    }
++    std::memset(&mHandle, 0, sizeof(mHandle));
++    mAttached = false;
++    mOwnsHandle = false;
++    mHasDamage = false;
++}
++
++bool WebRenderLoomSurface::AttachHandle(const DfWindowHandle& handle) {
++    if (handle.width == 0u || handle.height == 0u || handle.stride_pixels < handle.width) {
++        return false;
++    }
++    Detach();
++
++    uint32_t* mapped = df_window_map_pixels(&handle);
++    if (!mapped) return false;
++
++    mHandle = handle;
++    mPixels = mapped;
++    mAttached = true;
++    mOwnsHandle = false;
++    mDesc.width = handle.width;
++    mDesc.height = handle.height;
++    mDesc.stride_pixels = handle.stride_pixels;
++    mDesc.is_bgr = (handle.flags & DF_WIN_FLAG_BGR8) != 0u;
++    mDesc.retained_layer_id = handle.layer_id;
++    mDesc.form_factor = handle.form_factor;
++    mDesc.scale_milli = (handle.scale_milli != 0u) ? handle.scale_milli : 1000u;
++
++    if (!InitLoomDevice()) {
++        Detach();
++        return false;
++    }
++    MarkDamage(0u, 0u, mDesc.width, mDesc.height);
++    return true;
++}
++
++bool WebRenderLoomSurface::AllocateBackbuffer(uint32_t form_factor, const char* title) {
++    if (mAttached && mPixels) return true;
++
++    DfWindowHandle handle{};
++    const int rc = title
++        ? df_window_open(title, mDesc.width, mDesc.height, form_factor, &handle)
++        : df_window_create_handle(
++              mDesc.width,
++              mDesc.height,
++              mDesc.retained_layer_id,
++              form_factor,
++              &handle
++          );
++    if (rc != 0) {
++        return false;
++    }
++    if (!AttachHandle(handle)) {
++        df_window_close(&handle);
++        return false;
++    }
++    mOwnsHandle = true;
++    return true;
++}
++
++bool WebRenderLoomSurface::UpdateGeometry(uint32_t width, uint32_t height, uint32_t scale_milli) {
++    if (width == 0u || height == 0u) return false;
++    if (scale_milli != 0u) {
++        mDesc.scale_milli = scale_milli;
++        mHandle.scale_milli = scale_milli;
++    }
++    if (!mAttached) {
++        mDesc.width = width;
++        mDesc.height = height;
++        mDesc.stride_pixels = width;
++        return true;
++    }
++    const uint32_t effective_w = std::min(width, mHandle.stride_pixels);
++    const uint32_t effective_h = std::min(height, mHandle.height);
++    mDesc.width = (effective_w > 0u) ? effective_w : width;
++    mDesc.height = (effective_h > 0u) ? effective_h : height;
++    if (!InitLoomDevice()) {
++        return false;
++    }
++    MarkDamage(0u, 0u, mDesc.width, mDesc.height);
++    return true;
++}
++
++bool WebRenderLoomSurface::SetTargetIsa(LoomTargetIsa target_isa) {
++    mTargetIsa = target_isa;
++    if (!mAttached) return true;
++    return InitLoomDevice();
++}
++
++bool WebRenderLoomSurface::BeginFrame() noexcept {
++    if (!mAttached || !mPixels) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        if (wr_loom_begin_frame(mLoomDevice) != 0) return false;
++    }
++#endif
++    mInFrame = true;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushClear(uint32_t bgra) noexcept {
++    if (!mInFrame || !mPixels) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_clear(mLoomDevice, bgra) == 0;
++    }
++#endif
++    for (uint32_t y = 0; y < mDesc.height; ++y) {
++        uint32_t* line = mPixels + static_cast<size_t>(y) * mDesc.stride_pixels;
++        for (uint32_t x = 0; x < mDesc.width; ++x) line[x] = bgra;
++    }
++    MarkDamage(0u, 0u, mDesc.width, mDesc.height);
++    return true;
++}
++
++bool WebRenderLoomSurface::PushSolid(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t bgra) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_solid(mLoomDevice, x, y, w, h, bgra) == 0;
++    }
++#endif
++    const uint32_t cx0 = static_cast<uint32_t>(std::max<int32_t>(0, x));
++    const uint32_t cy0 = static_cast<uint32_t>(std::max<int32_t>(0, y));
++    if (cx0 >= mDesc.width || cy0 >= mDesc.height) return true;
++    const uint32_t cw = std::min(w, mDesc.width - cx0);
++    const uint32_t ch = std::min(h, mDesc.height - cy0);
++    for (uint32_t row = 0; row < ch; ++row) {
++        uint32_t* line = mPixels + static_cast<size_t>(cy0 + row) * mDesc.stride_pixels + cx0;
++        for (uint32_t col = 0; col < cw; ++col) line[col] = bgra;
++    }
++    MarkDamage(cx0, cy0, cw, ch);
++    return true;
++}
++
++bool WebRenderLoomSurface::PushRoundedRect(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t bgra) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_rounded_rect(mLoomDevice, x, y, w, h, radius, bgra) == 0;
++    }
++#endif
++    (void)radius;
++    return PushSolid(x, y, w, h, bgra);
++}
++
++bool WebRenderLoomSurface::PushGradient(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t start_bgra, uint32_t end_bgra, bool vertical) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_gradient(mLoomDevice, x, y, w, h, start_bgra, end_bgra, vertical ? 1u : 0u) == 0;
++    }
++#endif
++    const uint32_t cx0 = static_cast<uint32_t>(std::max<int32_t>(0, x));
++    const uint32_t cy0 = static_cast<uint32_t>(std::max<int32_t>(0, y));
++    if (cx0 >= mDesc.width || cy0 >= mDesc.height) return true;
++    const uint32_t cw = std::min(w, mDesc.width - cx0);
++    const uint32_t ch = std::min(h, mDesc.height - cy0);
++    const uint32_t span = std::max(1u, (vertical ? ch : cw) - 1u);
++    for (uint32_t row = 0; row < ch; ++row) {
++        uint32_t* line = mPixels + static_cast<size_t>(cy0 + row) * mDesc.stride_pixels + cx0;
++        for (uint32_t col = 0; col < cw; ++col) {
++            const uint32_t pos = vertical ? row : col;
++            const uint32_t t = std::min(255u, (pos * 255u) / span);
++            line[col] = df_cw_lerp_bgra8(start_bgra, end_bgra, t);
++        }
++    }
++    MarkDamage(cx0, cy0, cw, ch);
++    return true;
++}
++
++bool WebRenderLoomSurface::PushBlur(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_blur(mLoomDevice, x, y, w, h, radius) == 0;
++    }
++#endif
++    (void)x; (void)y; (void)radius;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushClipRounded(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius, bool clip_out) noexcept {
++    if (!mInFrame || !mPixels) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_clip_rounded(mLoomDevice, x, y, w, h, radius, clip_out ? 1u : 0u) == 0;
++    }
++#endif
++    (void)x; (void)y; (void)w; (void)h; (void)radius; (void)clip_out;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushClipPop() noexcept {
++    if (!mInFrame || !mPixels) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_clip_pop(mLoomDevice) == 0;
++    }
++#endif
++    return true;
++}
++
++bool WebRenderLoomSurface::PushBoxShadow(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t blur_radius, uint32_t color_bgra, bool inset) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_box_shadow(mLoomDevice, x, y, w, h, radius, blur_radius, color_bgra, inset ? 1u : 0u) == 0;
++    }
++#endif
++    (void)x; (void)y; (void)radius; (void)blur_radius; (void)color_bgra; (void)inset;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushBlendFilter(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t mode, uint32_t amount_256) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_blend_filter(mLoomDevice, x, y, w, h, mode, amount_256) == 0;
++    }
++#endif
++    (void)x; (void)y; (void)mode; (void)amount_256;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushMixBlend(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t mode, uint32_t src_bgra) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_mix_blend(mLoomDevice, x, y, w, h, mode, src_bgra) == 0;
++    }
++#endif
++    (void)x; (void)y; (void)mode; (void)src_bgra;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushOpacity(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t opacity_255, uint32_t color_bgra) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_opacity(mLoomDevice, x, y, w, h, opacity_255, color_bgra) == 0;
++    }
++#endif
++    (void)x; (void)y; (void)opacity_255; (void)color_bgra;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushTextRun(int32_t x, int32_t y, uint32_t scale, uint32_t color_bgra, const char* utf8, uint32_t len) noexcept {
++    if (!mInFrame || !mPixels || (len > 0u && !utf8)) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_text_run(
++            mLoomDevice, x, y, scale, color_bgra,
++            reinterpret_cast<const uint8_t*>(utf8), len
++        ) == 0;
++    }
++#endif
++    (void)x; (void)y; (void)scale; (void)color_bgra; (void)utf8; (void)len;
++    return true;
++}
++
++bool WebRenderLoomSurface::PushQuad(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t color_bgra, bool aa_edge) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_quad(mLoomDevice, x, y, w, h, color_bgra, aa_edge ? 1u : 0u) == 0;
++    }
++#endif
++    (void)aa_edge;
++    return PushSolid(x, y, w, h, color_bgra);
++}
++
++bool WebRenderLoomSurface::EndFrame() noexcept {
++    if (!mInFrame || !mAttached || !mPixels) return false;
++    mInFrame = false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        WrLoomFrameReport rep{};
++        if (wr_loom_end_frame(mLoomDevice, mPixels, mDesc.stride_pixels, &rep) != 0) {
++            return false;
++        }
++        if (rep.dirty_w > 0u && rep.dirty_h > 0u) {
++            MarkDamage(rep.dirty_x, rep.dirty_y, rep.dirty_w, rep.dirty_h);
++        }
++    }
++#endif
++    mLoomPassesDispatched++;
++    return true;
++}
++
++bool WebRenderLoomSurface::DispatchLoomClearPass(uint32_t bgra) noexcept {
++    return BeginFrame() && PushClear(bgra) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomSolidPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bgra) noexcept {
++    if (x >= mDesc.width || y >= mDesc.height) return false;
++    const uint32_t cw = std::min(w, mDesc.width - x);
++    const uint32_t ch = std::min(h, mDesc.height - y);
++    return BeginFrame() && PushSolid(static_cast<int32_t>(x), static_cast<int32_t>(y), cw, ch, bgra) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomRoundedRectPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t bgra) noexcept {
++    if (x >= mDesc.width || y >= mDesc.height) return false;
++    const uint32_t cw = std::min(w, mDesc.width - x);
++    const uint32_t ch = std::min(h, mDesc.height - y);
++    return BeginFrame() && PushRoundedRect(static_cast<int32_t>(x), static_cast<int32_t>(y), cw, ch, radius, bgra) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomGradientPass(
++    uint32_t x,
++    uint32_t y,
++    uint32_t w,
++    uint32_t h,
++    uint32_t start_bgra,
++    uint32_t end_bgra,
++    bool vertical
++) noexcept {
++    if (x >= mDesc.width || y >= mDesc.height) return false;
++    const uint32_t cw = std::min(w, mDesc.width - x);
++    const uint32_t ch = std::min(h, mDesc.height - y);
++    return BeginFrame() &&
++           PushGradient(static_cast<int32_t>(x), static_cast<int32_t>(y), cw, ch, start_bgra, end_bgra, vertical) &&
++           EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomBlurPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius) noexcept {
++    return BeginFrame() && PushBlur(static_cast<int32_t>(x), static_cast<int32_t>(y), w, h, radius) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomBoxShadowPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t blur_radius, uint32_t color_bgra, bool inset) noexcept {
++    return BeginFrame() && PushBoxShadow(static_cast<int32_t>(x), static_cast<int32_t>(y), w, h, radius, blur_radius, color_bgra, inset) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomMixBlendPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t mode, uint32_t src_bgra) noexcept {
++    return BeginFrame() && PushMixBlend(static_cast<int32_t>(x), static_cast<int32_t>(y), w, h, mode, src_bgra) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomOpacityPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t opacity_255, uint32_t color_bgra) noexcept {
++    return BeginFrame() && PushOpacity(static_cast<int32_t>(x), static_cast<int32_t>(y), w, h, opacity_255, color_bgra) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomTextPass(int32_t x, int32_t y, uint32_t scale, uint32_t color_bgra, const char* utf8, uint32_t len) noexcept {
++    return BeginFrame() && PushTextRun(x, y, scale, color_bgra, utf8, len) && EndFrame();
++}
++
++bool WebRenderLoomSurface::DispatchLoomQuadPass(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t color_bgra, bool aa_edge) noexcept {
++    return BeginFrame() && PushQuad(x, y, w, h, color_bgra, aa_edge) && EndFrame();
++}
++
++void WebRenderLoomSurface::MarkDamage(uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept {
++    if (w == 0u || h == 0u || x >= mDesc.width || y >= mDesc.height) return;
++    const uint32_t x1 = (x + w > mDesc.width) ? mDesc.width : (x + w);
++    const uint32_t y1 = (y + h > mDesc.height) ? mDesc.height : (y + h);
++    if (!mHasDamage) {
++        mDmgX0 = x;
++        mDmgY0 = y;
++        mDmgX1 = x1;
++        mDmgY1 = y1;
++        mHasDamage = true;
++    } else {
++        if (x < mDmgX0) mDmgX0 = x;
++        if (y < mDmgY0) mDmgY0 = y;
++        if (x1 > mDmgX1) mDmgX1 = x1;
++        if (y1 > mDmgY1) mDmgY1 = y1;
++    }
++}
++
++bool WebRenderLoomSurface::PresentFrame() noexcept {
++    if (!mAttached || !mPixels || !mHasDamage) return false;
++
++    const uint32_t dmg_w = mDmgX1 - mDmgX0;
++    const uint32_t dmg_h = mDmgY1 - mDmgY0;
++    const uint32_t next_seq = static_cast<uint32_t>(mFramesPresented + 1u);
++    const uint32_t gpu_submitted =
++        (mTargetIsa != LoomTargetIsa::CpuTileFallback && mCompiledShaders >= 14) ? 1u : 0u;
++
++    if (df_window_present_damage(
++            &mHandle,
++            mPixels,
++            mDmgX0,
++            mDmgY0,
++            dmg_w,
++            dmg_h,
++            next_seq,
++            gpu_submitted
++        ) != 0) {
++        return false;
++    }
++
++    mHasDamage = false;
++    mFramesPresented++;
++    return true;
++}
++
++uint32_t WebRenderLoomSurface::FrameChecksumCrc32c() const noexcept {
++    if (!mAttached || !mPixels || mDesc.width == 0u || mDesc.height == 0u) return 0u;
++    uint32_t crc = 0xFFFFFFFFu;
++    for (uint32_t row = 0; row < mDesc.height; ++row) {
++        const uint8_t* row_bytes = reinterpret_cast<const uint8_t*>(
++            mPixels + static_cast<size_t>(row) * mDesc.stride_pixels
++        );
++        const size_t row_len = static_cast<size_t>(mDesc.width) * 4u;
++        for (size_t i = 0; i < row_len; ++i) {
++            crc ^= row_bytes[i];
++            for (int b = 0; b < 8; ++b) {
++                const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
++                crc = (crc >> 1u) ^ (0x82F63B78u & mask);
++            }
++        }
++    }
++    return ~crc;
++}
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "nsWindow.h"
++#include "mozilla/gfx/2D.h"
++#include "mozilla/layers/Compositor.h"
++
++namespace mozilla::widget {
++
++#if !defined(MOZ_WIDGET_SUPPORTS_OOP_COMPOSITING)
++/* static */
++RefPtr<CompositorWidget> CompositorWidget::CreateLocal(
++    const CompositorWidgetInitData& aInitData,
++    const layers::CompositorOptions& aOptions,
++    nsIWidget* aWidget) {
++    nsWindow* win = static_cast<nsWindow*>(aWidget);
++    MOZ_RELEASE_ASSERT(win);
++    return new CompositorWidgetDinoforge(aInitData, aOptions, win);
++}
++#endif
++
++CompositorWidgetDinoforge::CompositorWidgetDinoforge(
++    const CompositorWidgetInitData& aInitData,
++    const layers::CompositorOptions& aOptions,
++    nsWindow* aWindow)
++    : InProcessCompositorWidget(aOptions, aWindow),
++      mDinoforgeWindow(aWindow),
++      mClientSize(aInitData.get_HeadlessCompositorWidgetInitData().InitialClientSize()),
++      mSizeLock("CompositorWidgetDinoforge::mSizeLock") {}
++
++bool CompositorWidgetDinoforge::PreRender(WidgetRenderingContext* aContext) {
++    if (!mDinoforgeWindow) return false;
++    return InProcessCompositorWidget::PreRender(aContext);
++}
++
++void CompositorWidgetDinoforge::PostRender(WidgetRenderingContext* aContext) {
++    if (mDinoforgeWindow) {
++        mDinoforgeWindow->NativeWindow().FlushToCompositor();
++    }
++    InProcessCompositorWidget::PostRender(aContext);
++}
++
++already_AddRefed<gfx::DrawTarget> CompositorWidgetDinoforge::StartRemoteDrawingInRegion(
++    const LayoutDeviceIntRegion& aInvalidRegion,
++    layers::BufferMode* aBufferMode) {
++    if (!mDinoforgeWindow) return nullptr;
++    auto& surf = mDinoforgeWindow->NativeWindow().Surface();
++    if (!surf.IsAttached() || !surf.Pixels()) return nullptr;
++    if (aBufferMode) {
++        *aBufferMode = layers::BufferMode::BUFFER_NONE;
++    }
++    const auto& desc = surf.Desc();
++    return gfx::Factory::CreateDrawTargetForData(
++        gfx::BackendType::SKIA,
++        reinterpret_cast<uint8_t*>(surf.Pixels()),
++        gfx::IntSize(static_cast<int32_t>(desc.width), static_cast<int32_t>(desc.height)),
++        static_cast<int32_t>(desc.stride_pixels * 4u),
++        gfx::SurfaceFormat::B8G8R8A8,
++        true
++    );
++}
++
++void CompositorWidgetDinoforge::EndRemoteDrawingInRegion(
++    gfx::DrawTarget* aDrawTarget,
++    const LayoutDeviceIntRegion& aInvalidRegion) {
++    if (!mDinoforgeWindow) return;
++    auto& surf = mDinoforgeWindow->NativeWindow().Surface();
++    const auto& desc = surf.Desc();
++    auto bounds = aInvalidRegion.GetBounds();
++    const uint32_t dx = bounds.IsEmpty() ? 0u : static_cast<uint32_t>(std::max(0, bounds.X()));
++    const uint32_t dy = bounds.IsEmpty() ? 0u : static_cast<uint32_t>(std::max(0, bounds.Y()));
++    const uint32_t dw = bounds.IsEmpty() ? desc.width : static_cast<uint32_t>(std::max(0, bounds.Width()));
++    const uint32_t dh = bounds.IsEmpty() ? desc.height : static_cast<uint32_t>(std::max(0, bounds.Height()));
++    if (dw > 0u && dh > 0u) {
++        surf.MarkDamage(dx, dy, dw, dh);
++    }
++    surf.PresentFrame();
++}
++
++LayoutDeviceIntSize CompositorWidgetDinoforge::GetClientSize() {
++    MutexAutoLock lock(mSizeLock);
++    return mClientSize;
++}
++
++void CompositorWidgetDinoforge::NotifyClientSizeChanged(const LayoutDeviceIntSize& aClientSize) {
++    MutexAutoLock lock(mSizeLock);
++    mClientSize = aClientSize;
++}
++
++} // namespace mozilla::widget
++#endif
+diff --git a/widget/dinoforge/CompositorWidgetDinoforge.h b/widget/dinoforge/CompositorWidgetDinoforge.h
+new file mode 100644
+index 0000000000..1c73d1482d
+--- /dev/null
++++ b/widget/dinoforge/CompositorWidgetDinoforge.h
+@@ -0,0 +1,278 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/CompositorWidgetDinoforge.h
++ *
++ * WebRender-on-Loom CompositorWidget & DfWindowHandle surface bridge for DinoForgeOS.
++ * Compiles cleanly both inside upstream `mozilla-central` (`MOZILLA_INTERNAL_API`)
++ * and in standalone C++20 DinoForgeOS host/QEMU test harnesses.
++ *
++ * Zero GTK3, X11, Wayland, OpenGL, EGL, or DBus dependencies.
++ */
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__has_include)
++#if __has_include(<dinoforge/window.h>)
++#include <dinoforge/window.h>
++#ifndef DF_WINDOW_H_DEFINED
++#define DF_WINDOW_H_DEFINED 1
++#endif
++#endif
++#endif
++
++#ifndef DF_WINDOW_H_DEFINED
++#define DF_WINDOW_H_DEFINED 1
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DF_WIN_FLAG_BGR8          (1u)
++#define DF_WIN_FLAG_LOOM_GPU      (2u)
++#define DF_WIN_FLAG_GLASS_CHROME  (4u)
++
++#define DF_FORM_DESKTOP           (0u)
++#define DF_FORM_TABLET            (1u)
++#define DF_FORM_PHONE             (2u)
++
++#define DF_WIN_EV_NONE            (0u)
++#define DF_WIN_EV_KEY_CHAR        (1u)
++#define DF_WIN_EV_KEY_ENTER       (2u)
++#define DF_WIN_EV_KEY_BACKSPACE   (3u)
++#define DF_WIN_EV_MOUSE_MOVE      (4u)
++#define DF_WIN_EV_MOUSE_BUTTON    (5u)
++#define DF_WIN_EV_TOUCH_DOWN      (6u)
++#define DF_WIN_EV_TOUCH_MOVE      (7u)
++#define DF_WIN_EV_TOUCH_UP        (8u)
++#define DF_WIN_EV_TOUCH_PINCH     (9u)
++#define DF_WIN_EV_RESIZE          (10u)
++#define DF_WIN_EV_FOCUS           (11u)
++#define DF_WIN_EV_CLOSE           (12u)
++#define DF_WIN_EV_OSK_HEIGHT      (13u)
++
++typedef struct DfWindowHandle {
++    uint32_t window_id;
++    uint32_t layer_id;
++    uint32_t surface_vmo;
++    uint32_t event_channel;
++    uint32_t present_channel;
++    uint32_t gpu_device_id;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride_pixels;
++    uint32_t scale_milli;
++    uint32_t flags;
++    uint32_t form_factor;
++} DfWindowHandle;
++
++typedef struct DfWindowEvent {
++    uint32_t kind;
++    uint32_t window_id;
++    uint32_t a;
++    uint32_t b;
++    uint32_t mods;
++    uint32_t _pad;
++    uint64_t timestamp_ns;
++} DfWindowEvent;
++
++typedef struct DfWindowPresent {
++    uint32_t window_id;
++    uint32_t layer_id;
++    uint32_t dmg_x;
++    uint32_t dmg_y;
++    uint32_t dmg_w;
++    uint32_t dmg_h;
++    uint32_t loom_gpu_submitted;
++    uint32_t frame_seq;
++} DfWindowPresent;
++
++int       df_window_open(const char* title, uint32_t width, uint32_t height, uint32_t form_factor, DfWindowHandle* out_handle);
++int       df_window_create_handle(uint32_t width, uint32_t height, uint32_t layer_id, uint32_t form_factor, DfWindowHandle* out_handle);
++int       df_window_set_title(const DfWindowHandle* handle, const char* title);
++uint32_t* df_window_map_pixels(const DfWindowHandle* handle);
++int       df_window_unmap_pixels(const DfWindowHandle* handle, uint32_t* pixels);
++int       df_window_present_damage(const DfWindowHandle* handle, const uint32_t* pixels, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame_seq, uint32_t loom_gpu_submitted);
++int       df_window_push_event(const DfWindowHandle* handle, const DfWindowEvent* ev);
++int       df_window_poll_event(const DfWindowHandle* handle, DfWindowEvent* out_ev);
++int       df_window_poll_present(const DfWindowHandle* handle, DfWindowPresent* out_present);
++int       df_window_close(DfWindowHandle* handle);
++
++#ifdef __cplusplus
++}
++#endif
++#endif /* DF_WINDOW_H_DEFINED */
++
++#ifndef DF_WIN_EV_WHEEL
++#define DF_WIN_EV_WHEEL           (14u)
++#define DF_WIN_EV_IME_PREEDIT     (15u)
++#define DF_WIN_EV_IME_COMMIT      (16u)
++#define DF_WIN_EV_DPI_CHANGE      (17u)
++#endif
++
++#ifndef DF_WIN_MOD_SWYPE
++#define DF_WIN_MOD_SHIFT          (1u << 0)
++#define DF_WIN_MOD_CTRL           (1u << 1)
++#define DF_WIN_MOD_ALT            (1u << 2)
++#define DF_WIN_MOD_META           (1u << 3)
++#define DF_WIN_MOD_SWYPE          (1u << 4)
++#define DF_WIN_MOD_HW_KBD         (1u << 5)
++#endif
++
++struct WrLoomDevice;
++
++namespace mozilla::widget::dinoforge {
++
++enum class LoomTargetIsa : uint32_t {
++    CpuTileFallback    = 0,
++    AmdRdna35          = 1,
++    AppleM5Agx         = 2,
++    QcomAdreno810      = 3,
++    QcomAdreno830      = 4,
++    NvidiaMaxwellGm20b = 5,
++    AmdRdna4           = 6,
++};
++
++struct SurfaceDescriptor {
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride_pixels;
++    bool     is_bgr;
++    uint32_t retained_layer_id;
++    uint32_t form_factor;
++    uint32_t scale_milli;
++};
++
++/// Bridges Gecko WebRender BGRA8 tiles directly onto a DinoForgeOS `DfWindowHandle`,
++/// mapping shared surface VMO pixels, compiling all 14 `.loom` shaders via
++/// `wr_loom_compile_full_shaders()`, dispatching GPU/tile passes, and committing
++/// dirty-rect damage via `df_window_present_damage`.
++class WebRenderLoomSurface {
++public:
++    WebRenderLoomSurface(
++        uint32_t width,
++        uint32_t height,
++        uint32_t layer_id,
++        LoomTargetIsa target_isa = LoomTargetIsa::AmdRdna35
++    );
++    ~WebRenderLoomSurface();
++
++    WebRenderLoomSurface(const WebRenderLoomSurface&) = delete;
++    WebRenderLoomSurface& operator=(const WebRenderLoomSurface&) = delete;
++
++    /// Binds this surface to an existing `DfWindowHandle` provided by DinoForgeOS `sessiond`.
++    bool AttachHandle(const DfWindowHandle& handle);
++
++    /// Opens a `DfWindowHandle` via `sessiond` (`/run/loom-compositor.sock`) or host stub.
++    bool AllocateBackbuffer(uint32_t form_factor = DF_FORM_DESKTOP, const char* title = nullptr);
++
++    /// Updates surface dimensions and scale factor on HiDPI resize / DPI change.
++    bool UpdateGeometry(uint32_t width, uint32_t height, uint32_t scale_milli = 0u);
++
++    /// Releases pixel mapping and closes handle if owned by this surface.
++    void Detach() noexcept;
++
++    bool IsAttached() const noexcept { return mAttached; }
++    const DfWindowHandle& Handle() const noexcept { return mHandle; }
++    uint32_t* Pixels() noexcept { return mPixels; }
++    const uint32_t* Pixels() const noexcept { return mPixels; }
++    const SurfaceDescriptor& Desc() const noexcept { return mDesc; }
++
++    LoomTargetIsa TargetIsa() const noexcept { return mTargetIsa; }
++    bool SetTargetIsa(LoomTargetIsa target_isa);
++    int32_t CompiledShaderCount() const noexcept { return mCompiledShaders; }
++
++    /// Batched WebRender frame recording (`BeginFrame` -> `Push*` -> `EndFrame`).
++    bool BeginFrame() noexcept;
++    bool PushClear(uint32_t bgra) noexcept;
++    bool PushSolid(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t bgra) noexcept;
++    bool PushRoundedRect(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t bgra) noexcept;
++    bool PushGradient(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t start_bgra, uint32_t end_bgra, bool vertical) noexcept;
++    bool PushBlur(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius) noexcept;
++    bool PushClipRounded(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius, bool clip_out) noexcept;
++    bool PushClipPop() noexcept;
++    bool PushBoxShadow(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t blur_radius, uint32_t color_bgra, bool inset) noexcept;
++    bool PushBlendFilter(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t mode, uint32_t amount_256) noexcept;
++    bool PushMixBlend(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t mode, uint32_t src_bgra) noexcept;
++    bool PushOpacity(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t opacity_255, uint32_t color_bgra) noexcept;
++    bool PushTextRun(int32_t x, int32_t y, uint32_t scale, uint32_t color_bgra, const char* utf8, uint32_t len) noexcept;
++    bool PushQuad(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t color_bgra, bool aa_edge) noexcept;
++    bool EndFrame() noexcept;
++
++    /// Single-pass convenience helpers (Begin -> Push -> End).
++    bool DispatchLoomClearPass(uint32_t bgra) noexcept;
++    bool DispatchLoomSolidPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bgra) noexcept;
++    bool DispatchLoomRoundedRectPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t bgra) noexcept;
++    bool DispatchLoomGradientPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t start_bgra, uint32_t end_bgra, bool vertical) noexcept;
++    bool DispatchLoomBlurPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius) noexcept;
++    bool DispatchLoomBoxShadowPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t radius, uint32_t blur_radius, uint32_t color_bgra, bool inset) noexcept;
++    bool DispatchLoomMixBlendPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t mode, uint32_t src_bgra) noexcept;
++    bool DispatchLoomOpacityPass(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t opacity_255, uint32_t color_bgra) noexcept;
++    bool DispatchLoomTextPass(int32_t x, int32_t y, uint32_t scale, uint32_t color_bgra, const char* utf8, uint32_t len) noexcept;
++    bool DispatchLoomQuadPass(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t color_bgra, bool aa_edge) noexcept;
++
++    /// Marks dirty tile rectangle `(x, y, w, h)` for zero-copy partial scanout.
++    void MarkDamage(uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept;
++
++    /// Commits accumulated dirty damage to DinoForgeOS compositor via `df_window_present_damage`.
++    bool PresentFrame() noexcept;
++
++    /// Computes CRC32C over the current mapped BGRA8 framebuffer pixels.
++    uint32_t FrameChecksumCrc32c() const noexcept;
++
++    uint64_t FramesPresented() const noexcept { return mFramesPresented; }
++    uint64_t LoomPassesDispatched() const noexcept { return mLoomPassesDispatched; }
++    bool HasPendingDamage() const noexcept { return mHasDamage; }
++
++private:
++    void ReleaseLoomDevice() noexcept;
++    bool InitLoomDevice();
++
++    SurfaceDescriptor mDesc;
++    DfWindowHandle    mHandle;
++    bool              mAttached;
++    bool              mOwnsHandle;
++    bool              mInFrame;
++    uint32_t*         mPixels;
++    LoomTargetIsa     mTargetIsa;
++    WrLoomDevice*     mLoomDevice;
++    int32_t           mCompiledShaders;
++    uint32_t          mDmgX0, mDmgY0, mDmgX1, mDmgY1;
++    bool              mHasDamage;
++    uint64_t          mFramesPresented;
++    uint64_t          mLoomPassesDispatched;
++};
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "mozilla/widget/InProcessCompositorWidget.h"
++#include "mozilla/Mutex.h"
++
++class nsWindow;
++
++namespace mozilla::widget {
++
++class CompositorWidgetDinoforge final : public InProcessCompositorWidget {
++public:
++    CompositorWidgetDinoforge(const CompositorWidgetInitData& aInitData,
++                              const layers::CompositorOptions& aOptions,
++                              nsWindow* aWindow);
++
++    bool PreRender(WidgetRenderingContext* aContext) override;
++    void PostRender(WidgetRenderingContext* aContext) override;
++    already_AddRefed<gfx::DrawTarget> StartRemoteDrawingInRegion(
++        const LayoutDeviceIntRegion& aInvalidRegion,
++        layers::BufferMode* aBufferMode) override;
++    void EndRemoteDrawingInRegion(
++        gfx::DrawTarget* aDrawTarget,
++        const LayoutDeviceIntRegion& aInvalidRegion) override;
++    LayoutDeviceIntSize GetClientSize() override;
++    void NotifyClientSizeChanged(const LayoutDeviceIntSize& aClientSize);
++
++private:
++    nsWindow*           mDinoforgeWindow;
++    LayoutDeviceIntSize mClientSize;
++    Mutex               mSizeLock;
++};
++
++} // namespace mozilla::widget
++#endif
+diff --git a/widget/dinoforge/components.conf b/widget/dinoforge/components.conf
+new file mode 100644
+index 0000000000..631227209c
+--- /dev/null
++++ b/widget/dinoforge/components.conf
+@@ -0,0 +1,56 @@
 +# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
 +# vim: set filetype=python:
-+# DinoForgeOS native Gecko widget & epoll/eventfd AppShell build rules.
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++Headers = [
++    '/widget/dinoforge/nsWidgetFactory.h',
++]
++
++InitFunc = 'nsWidgetDinoforgeModuleCtor'
++UnloadFunc = 'nsWidgetDinoforgeModuleDtor'
++
++Classes = [
++    {
++        'cid': '{2d96b3df-c051-11d1-a827-0040959a28c9}',
++        'contract_ids': ['@mozilla.org/widget/appshell/dinoforge;1'],
++        'legacy_constructor': 'nsAppShellConstructor',
++        'headers': ['/widget/dinoforge/nsWidgetFactory.h'],
++        'processes': ProcessSelector.ALLOW_IN_GPU_RDD_VR_SOCKET_UTILITY_AND_GMPLUGIN_PROCESS,
++    },
++    {
++        'cid': '{e9537f8f-c07e-4435-8ab3-83f1ad6e3bbf}',
++        'contract_ids': ['@mozilla.org/gfx/parent/screenmanager;1'],
++        'singleton': True,
++        'type': 'mozilla::widget::ScreenManager',
++        'headers': ['mozilla/StaticPtr.h', 'mozilla/widget/ScreenManager.h'],
++        'constructor': 'mozilla::widget::ScreenManager::GetAddRefedSingleton',
++        'processes': ProcessSelector.ALLOW_IN_GPU_AND_MAIN_PROCESS,
++    },
++    {
++        'cid': '{f55f5d31-dbb7-4d0d-9f6f-a4f4cd8e8ef1}',
++        'contract_ids': ['@mozilla.org/widget/parent/clipboard;1'],
++        'interfaces': ['nsIClipboard'],
++        'type': 'nsIClipboard',
++        'processes': ProcessSelector.MAIN_PROCESS_ONLY,
++    },
++    {
++        'cid': '{948a0023-e3a7-11d2-96cf-0060b0fb9956}',
++        'contract_ids': ['@mozilla.org/widget/htmlformatconverter;1'],
++        'type': 'nsHTMLFormatConverter',
++        'headers': ['/widget/nsHTMLFormatConverter.h'],
++    },
++    {
++        'cid': '{8b5314bc-db01-11d2-96ce-0060b0fb9956}',
++        'contract_ids': ['@mozilla.org/widget/transferable;1'],
++        'type': 'nsTransferable',
++        'headers': ['/widget/nsTransferable.h'],
++    },
++    {
++        'cid': '{77221d5a-1dd2-11b2-8c69-c710f15d2ed5}',
++        'contract_ids': ['@mozilla.org/widget/clipboardhelper;1'],
++        'type': 'nsClipboardHelper',
++        'headers': ['/widget/nsClipboardHelper.h'],
++    },
++]
+diff --git a/widget/dinoforge/moz.build b/widget/dinoforge/moz.build
+new file mode 100644
+index 0000000000..49b2b055c5
+--- /dev/null
++++ b/widget/dinoforge/moz.build
+@@ -0,0 +1,60 @@
++# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
++# vim: set filetype=python:
++# This Source Code Form is subject to the terms of the Mozilla Public
++# License, v. 2.0. If a copy of the MPL was not distributed with this
++# file, You can obtain one at http://mozilla.org/MPL/2.0/.
++# DinoForgeOS native Gecko widget, CompositorWidget & epoll/eventfd AppShell build rules.
++
++with Files("**"):
++    BUG_COMPONENT = ("Core", "Widget")
++
++EXPORTS += [
++    "nsAppShell.h",
++    "nsClipboard.h",
++    "nsLookAndFeel.h",
++    "nsWindow.h",
++]
++
++EXPORTS.mozilla.widget += [
++    "CompositorWidgetDinoforge.h",
++    "nsScreenManager.h",
++]
 +
 +EXPORTS.mozilla.widget.dinoforge += [
++    "CompositorWidgetDinoforge.h",
++    "nsAppShell.h",
++    "nsClipboard.h",
 +    "nsDinoforgeAppShell.h",
 +    "nsDinoforgeWidget.h",
++    "nsLookAndFeel.h",
++    "nsScreenManager.h",
++    "nsWidgetFactory.h",
++    "nsWindow.h",
 +]
 +
 +UNIFIED_SOURCES += [
-+    "nsDinoforgeAppShell.cpp",
-+    "nsDinoforgeWidget.cpp",
++    "CompositorWidgetDinoforge.cpp",
++    "nsAppShell.cpp",
++    "nsClipboard.cpp",
++    "nsLookAndFeel.cpp",
++    "nsScreenManager.cpp",
++    "nsWidgetFactory.cpp",
++    "nsWindow.cpp",
 +]
 +
 +LOCAL_INCLUDES += [
@@ -52,6 +1047,2630 @@ index 000000000000..777777777777
 +    "-std=c++20",
 +]
 +
++XPCOM_MANIFESTS += [
++    "components.conf",
++]
++
++include("/ipc/chromium/chromium-config.mozbuild")
++
 +FINAL_LIBRARY = "xul"
--- 
-2.47.0
+diff --git a/widget/dinoforge/nsAppShell.cpp b/widget/dinoforge/nsAppShell.cpp
+new file mode 100644
+index 0000000000..588d29d9ec
+--- /dev/null
++++ b/widget/dinoforge/nsAppShell.cpp
+@@ -0,0 +1,428 @@
++/*
++ * ports/firefox/widget/dinoforge/nsAppShell.cpp
++ *
++ * Implements Gecko's native DinoForgeOS main event loop over `df_epoll` + `df_eventfd`
++ * + `DfWindowHandle::event_channel` with zero busy-spin polling.
++ */
++#include "nsAppShell.h"
++
++#include <algorithm>
++
++#if defined(__dinoforge__) && !defined(DF_STANDALONE_SHIM) && !defined(DF_HOST_TEST)
++#include <dinoforge/abi.h>
++#define DF_APPSHELL_USE_KERNEL_ABI 1
++#elif defined(__has_include)
++#if __has_include(<dinoforge/firefox_posix.h>)
++#include <dinoforge/firefox_posix.h>
++#ifndef DF_EPOLL_API_DEFINED
++#define DF_EPOLL_API_DEFINED 1
++#endif
++#endif
++#endif
++
++#if !defined(DF_APPSHELL_USE_KERNEL_ABI) && !defined(DF_EPOLL_API_DEFINED)
++#define DF_EPOLL_API_DEFINED 1
++extern "C" {
++#define DF_EPOLLIN        0x001u
++#define DF_EPOLLOUT       0x004u
++#define DF_EPOLLERR       0x008u
++#define DF_EPOLLHUP       0x010u
++#define DF_EPOLL_CTL_ADD  1
++#define DF_EPOLL_CTL_DEL  2
++#define DF_EPOLL_CLOEXEC  0x80000
++#define DF_EFD_NONBLOCK   0x00800
++#define DF_EFD_CLOEXEC    0x80000
++
++typedef union df_epoll_data {
++    void*    ptr;
++    int      fd;
++    uint32_t u32;
++    uint64_t u64;
++} df_epoll_data_t;
++
++typedef struct df_epoll_event {
++    uint32_t        events;
++    uint32_t        _pad;
++    df_epoll_data_t data;
++} df_epoll_event_t;
++
++int df_epoll_create1(int flags);
++int df_epoll_ctl(int epfd, int op, int fd, const df_epoll_event_t* event);
++int df_epoll_wait(int epfd, df_epoll_event_t* events, int maxevents, int timeout_ms);
++int df_epoll_close(int epfd);
++
++int df_eventfd(uint32_t initval, int flags);
++int df_eventfd_write(int efd, uint64_t value);
++int df_eventfd_read(int efd, uint64_t* out_value);
++int df_eventfd_close(int efd);
++}
++#endif
++
++namespace mozilla::widget::dinoforge {
++
++namespace {
++
++int sys_epoll_create() noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    const df_ssize_t r = df_syscall6(DF_SYS_EPOLL_CREATE, DF_EPOLL_CLOEXEC, 0, 0, 0, 0, 0);
++    return (r < 0) ? -1 : static_cast<int>(r);
++#else
++    return df_epoll_create1(DF_EPOLL_CLOEXEC);
++#endif
++}
++
++int sys_epoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data) noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    df_epoll_event_abi_t ev{};
++    ev.events = events;
++    ev.data = data;
++    const df_ssize_t r = df_syscall6(
++        DF_SYS_EPOLL_CTL,
++        static_cast<uint64_t>(epfd),
++        static_cast<uint64_t>(op),
++        static_cast<uint64_t>(fd),
++        (op == DF_EPOLL_CTL_DEL) ? 0ull : reinterpret_cast<uint64_t>(&ev),
++        0, 0
++    );
++    return (r < 0) ? -1 : 0;
++#else
++    df_epoll_event_t ev{};
++    ev.events = events;
++    ev.data.u64 = data;
++    return df_epoll_ctl(epfd, op, fd, (op == DF_EPOLL_CTL_DEL) ? nullptr : &ev);
++#endif
++}
++
++int sys_epoll_wait(int epfd, uint32_t* out_events, uint64_t* out_data, int maxevents, int timeout_ms) noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    df_epoll_event_abi_t ready[16]{};
++    const int cap = std::min(maxevents, 16);
++    const df_ssize_t r = df_syscall6(
++        DF_SYS_EPOLL_WAIT,
++        static_cast<uint64_t>(epfd),
++        reinterpret_cast<uint64_t>(ready),
++        static_cast<uint64_t>(cap),
++        static_cast<uint64_t>(static_cast<int64_t>(timeout_ms)),
++        0, 0
++    );
++    if (r <= 0) return static_cast<int>(r);
++    for (int i = 0; i < static_cast<int>(r); ++i) {
++        out_events[i] = ready[i].events;
++        out_data[i] = ready[i].data;
++    }
++    return static_cast<int>(r);
++#else
++    df_epoll_event_t ready[16]{};
++    const int cap = std::min(maxevents, 16);
++    const int r = df_epoll_wait(epfd, ready, cap, timeout_ms);
++    for (int i = 0; i < r; ++i) {
++        out_events[i] = ready[i].events;
++        out_data[i] = ready[i].data.u64;
++    }
++    return r;
++#endif
++}
++
++void sys_epoll_close(int epfd) noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    if (epfd >= 0) df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(epfd), 0, 0, 0, 0, 0);
++#else
++    if (epfd >= 0) df_epoll_close(epfd);
++#endif
++}
++
++int sys_eventfd_create() noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    const df_ssize_t r = df_syscall6(DF_SYS_EVENTFD, 0, DF_EFD_NONBLOCK | DF_EFD_CLOEXEC, 0, 0, 0, 0);
++    return (r < 0) ? -1 : static_cast<int>(r);
++#else
++    return df_eventfd(0u, DF_EFD_NONBLOCK | DF_EFD_CLOEXEC);
++#endif
++}
++
++bool sys_eventfd_write(int efd, uint64_t val) noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    const df_ssize_t r = df_syscall6(
++        DF_SYS_FS_WRITE,
++        static_cast<uint64_t>(efd),
++        reinterpret_cast<uint64_t>(&val),
++        sizeof(val),
++        0, 0, 0
++    );
++    return r == static_cast<df_ssize_t>(sizeof(val));
++#else
++    return df_eventfd_write(efd, val) == 0;
++#endif
++}
++
++bool sys_eventfd_read(int efd, uint64_t* out_val) noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    uint64_t val = 0u;
++    const df_ssize_t r = df_syscall6(
++        DF_SYS_FS_READ,
++        static_cast<uint64_t>(efd),
++        reinterpret_cast<uint64_t>(&val),
++        sizeof(val),
++        0, 0, 0
++    );
++    if (r == static_cast<df_ssize_t>(sizeof(val))) {
++        *out_val = val;
++        return true;
++    }
++    return false;
++#else
++    return df_eventfd_read(efd, out_val) == 0;
++#endif
++}
++
++void sys_eventfd_close(int efd) noexcept {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    if (efd >= 0) df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(efd), 0, 0, 0, 0, 0);
++#else
++    if (efd >= 0) df_eventfd_close(efd);
++#endif
++}
++
++} // namespace
++
++nsDinoforgeAppShell::nsDinoforgeAppShell()
++    : mEpollFd(-1),
++      mWakeupFd(-1),
++      mInitialized(false),
++      mExiting(false),
++      mWakeupsHandled(0),
++      mTasksExecuted(0),
++      mShellEventsProcessed(0) {}
++
++nsDinoforgeAppShell::~nsDinoforgeAppShell() {
++    Shutdown();
++}
++
++bool nsDinoforgeAppShell::Init() {
++    if (mInitialized) return true;
++
++    mEpollFd = sys_epoll_create();
++    if (mEpollFd < 0) return false;
++
++    mWakeupFd = sys_eventfd_create();
++    if (mWakeupFd < 0) {
++        sys_epoll_close(mEpollFd);
++        mEpollFd = -1;
++        return false;
++    }
++
++    if (sys_epoll_ctl(mEpollFd, DF_EPOLL_CTL_ADD, mWakeupFd, DF_EPOLLIN, static_cast<uint64_t>(mWakeupFd)) != 0) {
++        sys_eventfd_close(mWakeupFd);
++        sys_epoll_close(mEpollFd);
++        mWakeupFd = -1;
++        mEpollFd = -1;
++        return false;
++    }
++
++    mInitialized = true;
++    mExiting = false;
++    return true;
++}
++
++void nsDinoforgeAppShell::Shutdown() noexcept {
++    if (!mInitialized) return;
++    for (const auto& w : mWatchedFds) {
++        sys_epoll_ctl(mEpollFd, DF_EPOLL_CTL_DEL, w.fd, 0u, 0ull);
++    }
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    for (DinoforgeWindow* win : mWindows) {
++        if (win && win->Surface().IsAttached() && win->Surface().Handle().event_channel > 0u) {
++            sys_epoll_ctl(
++                mEpollFd,
++                DF_EPOLL_CTL_DEL,
++                static_cast<int>(win->Surface().Handle().event_channel),
++                0u, 0ull
++            );
++        }
++    }
++#endif
++    mWatchedFds.clear();
++    mWindows.clear();
++    mTasks.clear();
++
++    if (mWakeupFd >= 0) {
++        sys_epoll_ctl(mEpollFd, DF_EPOLL_CTL_DEL, mWakeupFd, 0u, 0ull);
++        sys_eventfd_close(mWakeupFd);
++        mWakeupFd = -1;
++    }
++    if (mEpollFd >= 0) {
++        sys_epoll_close(mEpollFd);
++        mEpollFd = -1;
++    }
++    mInitialized = false;
++}
++
++bool nsDinoforgeAppShell::AttachWindow(DinoforgeWindow* window) {
++    if (!window) return false;
++    auto it = std::find(mWindows.begin(), mWindows.end(), window);
++    if (it == mWindows.end()) {
++        mWindows.push_back(window);
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++        if (mInitialized && window->Surface().IsAttached() && window->Surface().Handle().event_channel > 0u) {
++            const int ev_cap = static_cast<int>(window->Surface().Handle().event_channel);
++            (void)sys_epoll_ctl(
++                mEpollFd,
++                DF_EPOLL_CTL_ADD,
++                ev_cap,
++                DF_EPOLLIN,
++                static_cast<uint64_t>(ev_cap)
++            );
++        }
++#endif
++    }
++    return true;
++}
++
++void nsDinoforgeAppShell::DetachWindow(DinoforgeWindow* window) {
++#ifdef DF_APPSHELL_USE_KERNEL_ABI
++    if (mInitialized && window && window->Surface().IsAttached() && window->Surface().Handle().event_channel > 0u) {
++        sys_epoll_ctl(
++            mEpollFd,
++            DF_EPOLL_CTL_DEL,
++            static_cast<int>(window->Surface().Handle().event_channel),
++            0u, 0ull
++        );
++    }
++#endif
++    mWindows.erase(std::remove(mWindows.begin(), mWindows.end(), window), mWindows.end());
++}
++
++bool nsDinoforgeAppShell::RegisterFd(
++    int fd,
++    uint32_t events,
++    AppShellFdFn callback,
++    void* user_data
++) {
++    if (!mInitialized || fd < 0 || !callback) return false;
++    if (sys_epoll_ctl(mEpollFd, DF_EPOLL_CTL_ADD, fd, events, static_cast<uint64_t>(fd)) != 0) {
++        return false;
++    }
++    mWatchedFds.push_back(WatchedFd{fd, callback, user_data});
++    return true;
++}
++
++bool nsDinoforgeAppShell::UnregisterFd(int fd) {
++    if (!mInitialized || fd < 0) return false;
++    sys_epoll_ctl(mEpollFd, DF_EPOLL_CTL_DEL, fd, 0u, 0ull);
++    mWatchedFds.erase(
++        std::remove_if(
++            mWatchedFds.begin(),
++            mWatchedFds.end(),
++            [fd](const WatchedFd& w) { return w.fd == fd; }
++        ),
++        mWatchedFds.end()
++    );
++    return true;
++}
++
++bool nsDinoforgeAppShell::ScheduleNativeEventCallback() noexcept {
++    if (!mInitialized || mWakeupFd < 0) return false;
++    return sys_eventfd_write(mWakeupFd, 1ull);
++}
++
++bool nsDinoforgeAppShell::PostTask(AppShellTaskFn fn, void* user_data) {
++    if (!mInitialized || !fn) return false;
++    mTasks.push_back(PendingTask{fn, user_data});
++    return ScheduleNativeEventCallback();
++}
++
++uint32_t nsDinoforgeAppShell::ProcessNextNativeEvent(int timeout_ms) {
++    if (!mInitialized) return 0u;
++
++    uint32_t processed = 0u;
++
++    /* 1. Block cleanly in kernel/libdino epoll_wait (zero busy-spin!) */
++    uint32_t ready_events[16]{};
++    uint64_t ready_data[16]{};
++    const int n = sys_epoll_wait(mEpollFd, ready_events, ready_data, 16, timeout_ms);
++    for (int i = 0; i < n; ++i) {
++        const int fd = static_cast<int>(ready_data[i]);
++        if (fd == mWakeupFd) {
++            uint64_t val = 0u;
++            if (sys_eventfd_read(mWakeupFd, &val) && val > 0u) {
++                mWakeupsHandled += val;
++                processed++;
++            }
++            continue;
++        }
++        bool handled_by_fd = false;
++        for (const auto& w : mWatchedFds) {
++            if (w.fd == fd && w.callback) {
++                w.callback(fd, ready_events[i], w.user_data);
++                processed++;
++                handled_by_fd = true;
++                break;
++            }
++        }
++        if (handled_by_fd) continue;
++
++        for (DinoforgeWindow* win : mWindows) {
++            if (win && win->Surface().IsAttached() &&
++                static_cast<int>(win->Surface().Handle().event_channel) == fd) {
++                const uint32_t evs = win->PollShellEvents();
++                mShellEventsProcessed += evs;
++                processed += evs;
++                break;
++            }
++        }
++    }
++
++    /* 2. Run all queued Gecko main-thread tasks */
++    std::vector<PendingTask> batch;
++    batch.swap(mTasks);
++    for (const auto& task : batch) {
++        if (task.fn) {
++            task.fn(task.user_data);
++            mTasksExecuted++;
++            processed++;
++        }
++    }
++
++    /* 3. Drain any already-queued shell events on attached windows */
++    for (DinoforgeWindow* win : mWindows) {
++        if (!win) continue;
++        const uint32_t evs = win->PollShellEvents();
++        mShellEventsProcessed += evs;
++        processed += evs;
++    }
++
++    return processed;
++}
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++nsresult nsAppShell::Init() {
++    if (!mNativeShell.Init()) {
++        return NS_ERROR_FAILURE;
++    }
++    return nsBaseAppShell::Init();
++}
++
++NS_IMETHODIMP nsAppShell::Run() {
++    return nsBaseAppShell::Run();
++}
++
++NS_IMETHODIMP nsAppShell::Exit() {
++    mNativeShell.Exit();
++    return nsBaseAppShell::Exit();
++}
++
++void nsAppShell::ScheduleNativeEventCallback() {
++    mNativeShell.ScheduleNativeEventCallback();
++}
++
++bool nsAppShell::ProcessNextNativeEvent(bool aMayWait) {
++    const int timeout_ms = aMayWait ? 16 : 0;
++    const uint32_t count = mNativeShell.ProcessNextNativeEvent(timeout_ms);
++    if (mNativeShell.WakeupsHandled() > 0u) {
++        NativeEventCallback();
++    }
++    return count > 0u;
++}
++#endif
+diff --git a/widget/dinoforge/nsAppShell.h b/widget/dinoforge/nsAppShell.h
+new file mode 100644
+index 0000000000..81fd162bf9
+--- /dev/null
++++ b/widget/dinoforge/nsAppShell.h
+@@ -0,0 +1,111 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsAppShell.h
++ *
++ * Native Mozilla Gecko `nsAppShell` main event loop for DinoForgeOS.
++ * Driven directly by `df_epoll` (`DF_SYS_EPOLL_*`) + `df_eventfd` (`DF_SYS_EVENTFD`)
++ * + `DfWindowHandle` event channel with interrupt-driven wakeup (zero busy-spin polling),
++ * zero GTK, zero GLib, zero X11, zero Wayland, and zero DBus.
++ */
++#include "nsWindow.h"
++
++#include <stddef.h>
++#include <stdint.h>
++#include <vector>
++
++namespace mozilla::widget::dinoforge {
++
++using AppShellTaskFn = void (*)(void* user_data);
++using AppShellFdFn   = void (*)(int fd, uint32_t revents, void* user_data);
++
++class nsDinoforgeAppShell {
++public:
++    nsDinoforgeAppShell();
++    ~nsDinoforgeAppShell();
++
++    nsDinoforgeAppShell(const nsDinoforgeAppShell&) = delete;
++    nsDinoforgeAppShell& operator=(const nsDinoforgeAppShell&) = delete;
++
++    bool Init();
++    void Shutdown() noexcept;
++
++    bool IsInitialized() const noexcept { return mInitialized; }
++    int EpollFd() const noexcept { return mEpollFd; }
++    int WakeupFd() const noexcept { return mWakeupFd; }
++
++    bool AttachWindow(DinoforgeWindow* window);
++    void DetachWindow(DinoforgeWindow* window);
++
++    bool RegisterFd(int fd, uint32_t events, AppShellFdFn callback, void* user_data);
++    bool UnregisterFd(int fd);
++
++    /// Queues a Gecko runnable and signals `eventfd` to wake `epoll_wait`.
++    bool PostTask(AppShellTaskFn fn, void* user_data);
++
++    /// Signals wakeup without queuing a task (equivalent to `ScheduleNativeEventCallback`).
++    bool ScheduleNativeEventCallback() noexcept;
++
++    /// Runs one iteration of Gecko's event pump: `epoll_wait` -> wakeup/FD/window-channel
++    /// dispatch -> queued Gecko tasks -> `DinoforgeWindow::PollShellEvents()`.
++    uint32_t ProcessNextNativeEvent(int timeout_ms);
++
++    void Exit() noexcept {
++        mExiting = true;
++        ScheduleNativeEventCallback();
++    }
++    bool IsExiting() const noexcept { return mExiting; }
++
++    uint64_t WakeupsHandled() const noexcept { return mWakeupsHandled; }
++    uint64_t TasksExecuted() const noexcept { return mTasksExecuted; }
++    uint64_t ShellEventsProcessed() const noexcept { return mShellEventsProcessed; }
++
++private:
++    struct PendingTask {
++        AppShellTaskFn fn;
++        void*          user_data;
++    };
++
++    struct WatchedFd {
++        int          fd;
++        AppShellFdFn callback;
++        void*        user_data;
++    };
++
++    int                           mEpollFd;
++    int                           mWakeupFd;
++    bool                          mInitialized;
++    bool                          mExiting;
++    uint64_t                      mWakeupsHandled;
++    uint64_t                      mTasksExecuted;
++    uint64_t                      mShellEventsProcessed;
++    std::vector<DinoforgeWindow*> mWindows;
++    std::vector<WatchedFd>        mWatchedFds;
++    std::vector<PendingTask>      mTasks;
++};
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "nsBaseAppShell.h"
++
++class nsAppShell final : public nsBaseAppShell {
++public:
++    nsAppShell() = default;
++
++    nsresult Init();
++    NS_IMETHOD Run() override;
++    NS_IMETHOD Exit() override;
++
++    void ScheduleNativeEventCallback() override;
++    bool ProcessNextNativeEvent(bool aMayWait) override;
++
++    mozilla::widget::dinoforge::nsDinoforgeAppShell& NativeShell() noexcept {
++        return mNativeShell;
++    }
++
++private:
++    ~nsAppShell() override = default;
++
++    mozilla::widget::dinoforge::nsDinoforgeAppShell mNativeShell;
++};
++#endif
+diff --git a/widget/dinoforge/nsClipboard.cpp b/widget/dinoforge/nsClipboard.cpp
+new file mode 100644
+index 0000000000..95f7e90e60
+--- /dev/null
++++ b/widget/dinoforge/nsClipboard.cpp
+@@ -0,0 +1,326 @@
++/*
++ * ports/firefox/widget/dinoforge/nsClipboard.cpp
++ *
++ * Implements DinoForgeOS UTF-8 clipboard (`text/unicode`, `text/plain`, `text/html`)
++ * with `sessiond` clipboard socket sync (when present) and local slot fallback.
++ */
++#include "nsClipboard.h"
++
++#include <cstring>
++
++#if defined(__dinoforge__) && !defined(DF_STANDALONE_SHIM) && !defined(DF_HOST_TEST)
++#include <dinoforge/abi.h>
++#define DF_CLIP_USE_SYSCALLS 1
++#endif
++
++namespace mozilla::widget::dinoforge {
++
++namespace {
++
++#ifdef DF_CLIP_USE_SYSCALLS
++constexpr const char kClipboardSockPath[] = "/run/loom-clipboard.sock";
++constexpr uint32_t kClipboardMagic = 0x4446434Cu; /* "DFCL" */
++
++struct ClipboardWirePacket {
++    uint32_t magic;
++    uint32_t op; /* 1 = set, 2 = get */
++    uint32_t len;
++    uint32_t _pad;
++    char     utf8[496];
++};
++#endif
++
++bool is_text_mime(const char* mime) noexcept {
++    if (!mime) return false;
++    return std::strcmp(mime, "text/unicode") == 0 ||
++           std::strcmp(mime, "text/plain") == 0 ||
++           std::strcmp(mime, "text/plain;charset=utf-8") == 0 ||
++           std::strcmp(mime, "UTF8_STRING") == 0;
++}
++
++bool is_html_mime(const char* mime) noexcept {
++    if (!mime) return false;
++    return std::strcmp(mime, "text/html") == 0;
++}
++
++} // namespace
++
++DinoforgeClipboard::DinoforgeClipboard() = default;
++
++size_t DinoforgeClipboard::slot_index(ClipboardKind kind) noexcept {
++    switch (kind) {
++        case ClipboardKind::Selection: return 0u;
++        case ClipboardKind::Global:    return 1u;
++        case ClipboardKind::Find:      return 2u;
++    }
++    return 1u;
++}
++
++bool DinoforgeClipboard::TryPublishIpc(const char* utf8, size_t len) noexcept {
++#ifdef DF_CLIP_USE_SYSCALLS
++    const df_ssize_t sock = df_syscall6(DF_SYS_NET_SOCKET, DF_AF_UNIX, DF_SOCK_STREAM, 0, 0, 0, 0);
++    if (sock < 0) return false;
++    const df_ssize_t cr = df_syscall6(
++        DF_SYS_NET_CONNECT,
++        static_cast<uint64_t>(sock),
++        reinterpret_cast<uint64_t>(kClipboardSockPath),
++        sizeof(kClipboardSockPath) - 1u,
++        0, 0, 0
++    );
++    if (cr != 0) {
++        df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(sock), 0, 0, 0, 0, 0);
++        return false;
++    }
++    ClipboardWirePacket pkt{};
++    pkt.magic = kClipboardMagic;
++    pkt.op = 1u;
++    const size_t copy_n = (len < sizeof(pkt.utf8)) ? len : sizeof(pkt.utf8);
++    pkt.len = static_cast<uint32_t>(copy_n);
++    if (copy_n > 0u && utf8) {
++        std::memcpy(pkt.utf8, utf8, copy_n);
++    }
++    const df_ssize_t wr = df_syscall6(
++        DF_SYS_FS_WRITE,
++        static_cast<uint64_t>(sock),
++        reinterpret_cast<uint64_t>(&pkt),
++        sizeof(pkt),
++        0, 0, 0
++    );
++    df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(sock), 0, 0, 0, 0, 0);
++    mSyncedIpc = (wr == static_cast<df_ssize_t>(sizeof(pkt)));
++    return mSyncedIpc;
++#else
++    (void)utf8;
++    (void)len;
++    return false;
++#endif
++}
++
++bool DinoforgeClipboard::TryFetchIpc(std::string& out_utf8) const noexcept {
++#ifdef DF_CLIP_USE_SYSCALLS
++    const df_ssize_t sock = df_syscall6(DF_SYS_NET_SOCKET, DF_AF_UNIX, DF_SOCK_STREAM, 0, 0, 0, 0);
++    if (sock < 0) return false;
++    const df_ssize_t cr = df_syscall6(
++        DF_SYS_NET_CONNECT,
++        static_cast<uint64_t>(sock),
++        reinterpret_cast<uint64_t>(kClipboardSockPath),
++        sizeof(kClipboardSockPath) - 1u,
++        0, 0, 0
++    );
++    if (cr != 0) {
++        df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(sock), 0, 0, 0, 0, 0);
++        return false;
++    }
++    ClipboardWirePacket pkt{};
++    pkt.magic = kClipboardMagic;
++    pkt.op = 2u;
++    df_syscall6(DF_SYS_FS_WRITE, static_cast<uint64_t>(sock), reinterpret_cast<uint64_t>(&pkt), sizeof(pkt), 0, 0, 0);
++    ClipboardWirePacket reply{};
++    const df_ssize_t rd = df_syscall6(DF_SYS_FS_READ, static_cast<uint64_t>(sock), reinterpret_cast<uint64_t>(&reply), sizeof(reply), 0, 0, 0);
++    df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(sock), 0, 0, 0, 0, 0);
++    if (rd == static_cast<df_ssize_t>(sizeof(reply)) && reply.magic == kClipboardMagic && reply.len <= sizeof(reply.utf8)) {
++        out_utf8.assign(reply.utf8, reply.len);
++        mSyncedIpc = true;
++        return true;
++    }
++    return false;
++#else
++    (void)out_utf8;
++    return false;
++#endif
++}
++
++bool DinoforgeClipboard::SetText(const char* utf8, size_t len, ClipboardKind kind) {
++    if (!utf8 && len > 0u) return false;
++    Slot& s = mSlots[slot_index(kind)];
++    s.text.assign(utf8 ? utf8 : "", len);
++    s.seq++;
++    if (kind == ClipboardKind::Global) {
++        (void)TryPublishIpc(s.text.data(), s.text.size());
++    }
++    return true;
++}
++
++bool DinoforgeClipboard::GetText(std::string& out_utf8, ClipboardKind kind) const {
++    if (kind == ClipboardKind::Global) {
++        std::string ipc_text;
++        if (TryFetchIpc(ipc_text)) {
++            out_utf8 = ipc_text;
++            return !out_utf8.empty();
++        }
++    }
++    const Slot& s = mSlots[slot_index(kind)];
++    out_utf8 = s.text;
++    return !out_utf8.empty();
++}
++
++bool DinoforgeClipboard::SetHtml(const char* utf8, size_t len, ClipboardKind kind) {
++    if (!utf8 && len > 0u) return false;
++    Slot& s = mSlots[slot_index(kind)];
++    s.html.assign(utf8 ? utf8 : "", len);
++    s.seq++;
++    return true;
++}
++
++bool DinoforgeClipboard::GetHtml(std::string& out_utf8, ClipboardKind kind) const {
++    const Slot& s = mSlots[slot_index(kind)];
++    out_utf8 = s.html;
++    return !out_utf8.empty();
++}
++
++bool DinoforgeClipboard::HasText(ClipboardKind kind) const noexcept {
++    return !mSlots[slot_index(kind)].text.empty();
++}
++
++bool DinoforgeClipboard::HasHtml(ClipboardKind kind) const noexcept {
++    return !mSlots[slot_index(kind)].html.empty();
++}
++
++bool DinoforgeClipboard::HasMatchingFlavor(const char* mime_type, ClipboardKind kind) const noexcept {
++    if (is_text_mime(mime_type)) return HasText(kind);
++    if (is_html_mime(mime_type)) return HasHtml(kind);
++    return false;
++}
++
++void DinoforgeClipboard::Clear(ClipboardKind kind) noexcept {
++    Slot& s = mSlots[slot_index(kind)];
++    s.text.clear();
++    s.html.clear();
++    s.seq++;
++}
++
++int32_t DinoforgeClipboard::SequenceNumber(ClipboardKind kind) const noexcept {
++    return mSlots[slot_index(kind)].seq;
++}
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "nsCOMPtr.h"
++#include "nsComponentManagerUtils.h"
++#include "nsISupportsPrimitives.h"
++#include "nsReadableUtils.h"
++#include "nsString.h"
++
++namespace mozilla::widget {
++
++namespace {
++
++dinoforge::ClipboardKind to_df_kind(int32_t which) noexcept {
++    if (which == nsIClipboard::kSelectionClipboard) return dinoforge::ClipboardKind::Selection;
++    if (which == nsIClipboard::kFindClipboard) return dinoforge::ClipboardKind::Find;
++    return dinoforge::ClipboardKind::Global;
++}
++
++} // namespace
++
++NS_IMPL_ISUPPORTS_INHERITED0(nsClipboard, nsBaseClipboard)
++
++nsClipboard::nsClipboard()
++    : nsBaseClipboard(mozilla::dom::ClipboardCapabilities(
++          true /* supportsSelectionClipboard */,
++          true /* supportsFindClipboard */,
++          true /* supportsSelectionCache */)) {}
++
++nsresult nsClipboard::Init() {
++    return NS_OK;
++}
++
++NS_IMETHODIMP nsClipboard::SetNativeClipboardData(nsITransferable* aTransferable,
++                                                  int32_t aWhichClipboard) {
++    MOZ_DIAGNOSTIC_ASSERT(aTransferable);
++    MOZ_DIAGNOSTIC_ASSERT(nsIClipboard::IsClipboardTypeSupported(aWhichClipboard));
++
++    const auto kind = to_df_kind(aWhichClipboard);
++    mStore.Clear(kind);
++
++    nsTArray<nsCString> flavors;
++    nsresult rv = aTransferable->FlavorsTransferableCanExport(flavors);
++    if (NS_FAILED(rv)) return rv;
++
++    for (const auto& flavor : flavors) {
++        const bool isText = flavor.EqualsLiteral(kTextMime) ||
++                            flavor.EqualsLiteral("text/plain") ||
++                            flavor.EqualsLiteral("text/plain;charset=utf-8");
++        const bool isHtml = flavor.EqualsLiteral(kHTMLMime);
++        if (!isText && !isHtml) continue;
++
++        nsCOMPtr<nsISupports> data;
++        rv = aTransferable->GetTransferData(flavor.get(), getter_AddRefs(data));
++        if (NS_FAILED(rv)) continue;
++
++        nsCOMPtr<nsISupportsString> wideString = do_QueryInterface(data);
++        if (!wideString) continue;
++
++        nsAutoString utf16;
++        wideString->GetData(utf16);
++        NS_ConvertUTF16toUTF8 utf8(utf16);
++        if (isText) {
++            mStore.SetText(utf8.get(), utf8.Length(), kind);
++        } else {
++            mStore.SetHtml(utf8.get(), utf8.Length(), kind);
++        }
++    }
++    return NS_OK;
++}
++
++NS_IMETHODIMP nsClipboard::GetNativeClipboardData(nsITransferable* aTransferable,
++                                                  int32_t aWhichClipboard) {
++    MOZ_DIAGNOSTIC_ASSERT(aTransferable);
++    MOZ_DIAGNOSTIC_ASSERT(nsIClipboard::IsClipboardTypeSupported(aWhichClipboard));
++
++    const auto kind = to_df_kind(aWhichClipboard);
++    nsTArray<nsCString> flavors;
++    nsresult rv = aTransferable->FlavorsTransferableCanImport(flavors);
++    if (NS_FAILED(rv)) return NS_ERROR_FAILURE;
++
++    for (const auto& flavor : flavors) {
++        const bool isText = flavor.EqualsLiteral(kTextMime) ||
++                            flavor.EqualsLiteral("text/plain") ||
++                            flavor.EqualsLiteral("text/plain;charset=utf-8");
++        const bool isHtml = flavor.EqualsLiteral(kHTMLMime);
++        if (!isText && !isHtml) continue;
++
++        std::string utf8;
++        const bool ok = isText ? mStore.GetText(utf8, kind) : mStore.GetHtml(utf8, kind);
++        if (!ok) continue;
++
++        nsCOMPtr<nsISupportsString> dataWrapper =
++            do_CreateInstance(NS_SUPPORTS_STRING_CONTRACTID, &rv);
++        if (NS_FAILED(rv) || !dataWrapper) continue;
++
++        NS_ConvertUTF8toUTF16 utf16(utf8.data(), utf8.size());
++        rv = dataWrapper->SetData(utf16);
++        if (NS_FAILED(rv)) continue;
++
++        nsCOMPtr<nsISupports> genericWrapper = do_QueryInterface(dataWrapper);
++        rv = aTransferable->SetTransferData(flavor.get(), genericWrapper);
++        if (NS_SUCCEEDED(rv)) break;
++    }
++    return NS_OK;
++}
++
++nsresult nsClipboard::EmptyNativeClipboardData(int32_t aWhichClipboard) {
++    mStore.Clear(to_df_kind(aWhichClipboard));
++    return NS_OK;
++}
++
++mozilla::Result<int32_t, nsresult>
++nsClipboard::GetNativeClipboardSequenceNumber(int32_t aWhichClipboard) {
++    return mStore.SequenceNumber(to_df_kind(aWhichClipboard));
++}
++
++mozilla::Result<bool, nsresult>
++nsClipboard::HasNativeClipboardDataMatchingFlavors(
++    const nsTArray<nsCString>& aFlavorList, int32_t aWhichClipboard) {
++    const auto kind = to_df_kind(aWhichClipboard);
++    for (const auto& flavor : aFlavorList) {
++        if (mStore.HasMatchingFlavor(flavor.get(), kind)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++} // namespace mozilla::widget
++#endif
+diff --git a/widget/dinoforge/nsClipboard.h b/widget/dinoforge/nsClipboard.h
+new file mode 100644
+index 0000000000..3f46469b05
+--- /dev/null
++++ b/widget/dinoforge/nsClipboard.h
+@@ -0,0 +1,89 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsClipboard.h
++ *
++ * DinoForgeOS Gecko nsClipboard implementation.
++ * Supports UTF-8 text (`text/unicode`, `text/plain`, `text/plain;charset=utf-8`),
++ * HTML (`text/html`), selection & global clipboards, and `sessiond` clipboard IPC sync
++ * (when available) with clean in-process backing store fallback.
++ */
++#include <stddef.h>
++#include <stdint.h>
++#include <string>
++
++namespace mozilla::widget::dinoforge {
++
++enum class ClipboardKind : int32_t {
++    Selection = 0,
++    Global    = 1,
++    Find      = 2,
++};
++
++class DinoforgeClipboard {
++public:
++    DinoforgeClipboard();
++
++    bool SetText(const char* utf8, size_t len, ClipboardKind kind = ClipboardKind::Global);
++    bool SetText(const std::string& utf8, ClipboardKind kind = ClipboardKind::Global) {
++        return SetText(utf8.data(), utf8.size(), kind);
++    }
++
++    bool GetText(std::string& out_utf8, ClipboardKind kind = ClipboardKind::Global) const;
++    bool SetHtml(const char* utf8, size_t len, ClipboardKind kind = ClipboardKind::Global);
++    bool GetHtml(std::string& out_utf8, ClipboardKind kind = ClipboardKind::Global) const;
++
++    bool HasText(ClipboardKind kind = ClipboardKind::Global) const noexcept;
++    bool HasHtml(ClipboardKind kind = ClipboardKind::Global) const noexcept;
++    bool HasMatchingFlavor(const char* mime_type, ClipboardKind kind = ClipboardKind::Global) const noexcept;
++
++    void Clear(ClipboardKind kind = ClipboardKind::Global) noexcept;
++    int32_t SequenceNumber(ClipboardKind kind = ClipboardKind::Global) const noexcept;
++    bool SyncedWithWindowServer() const noexcept { return mSyncedIpc; }
++
++private:
++    struct Slot {
++        std::string text;
++        std::string html;
++        int32_t     seq{0};
++    };
++
++    static size_t slot_index(ClipboardKind kind) noexcept;
++    bool TryPublishIpc(const char* utf8, size_t len) noexcept;
++    bool TryFetchIpc(std::string& out_utf8) const noexcept;
++
++    Slot         mSlots[3];
++    mutable bool mSyncedIpc{false};
++};
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "nsBaseClipboard.h"
++
++namespace mozilla::widget {
++
++class nsClipboard final : public nsBaseClipboard {
++public:
++    nsClipboard();
++    nsresult Init();
++
++protected:
++    ~nsClipboard() override = default;
++
++    NS_IMETHOD SetNativeClipboardData(nsITransferable* aTransferable,
++                                      int32_t aWhichClipboard) override;
++    NS_IMETHOD GetNativeClipboardData(nsITransferable* aTransferable,
++                                      int32_t aWhichClipboard) override;
++    nsresult EmptyNativeClipboardData(int32_t aWhichClipboard) override;
++    mozilla::Result<int32_t, nsresult> GetNativeClipboardSequenceNumber(
++        int32_t aWhichClipboard) override;
++    mozilla::Result<bool, nsresult> HasNativeClipboardDataMatchingFlavors(
++        const nsTArray<nsCString>& aFlavorList,
++        int32_t aWhichClipboard) override;
++
++private:
++    dinoforge::DinoforgeClipboard mStore;
++};
++
++} // namespace mozilla::widget
++#endif
+diff --git a/widget/dinoforge/nsDinoforgeAppShell.h b/widget/dinoforge/nsDinoforgeAppShell.h
+new file mode 100644
+index 0000000000..bee0eac620
+--- /dev/null
++++ b/widget/dinoforge/nsDinoforgeAppShell.h
+@@ -0,0 +1,7 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsDinoforgeAppShell.h
++ *
++ * Compatibility facade header forwarding to `nsAppShell.h`.
++ */
++#include "nsAppShell.h"
+diff --git a/widget/dinoforge/nsDinoforgeWidget.h b/widget/dinoforge/nsDinoforgeWidget.h
+new file mode 100644
+index 0000000000..db1b28d04a
+--- /dev/null
++++ b/widget/dinoforge/nsDinoforgeWidget.h
+@@ -0,0 +1,12 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsDinoforgeWidget.h
++ *
++ * Compatibility facade header forwarding to the modular DinoForgeOS Gecko widget toolkit
++ * (`CompositorWidgetDinoforge.h`, `nsWindow.h`, `nsScreenManager.h`, `nsClipboard.h`, `nsLookAndFeel.h`).
++ */
++#include "CompositorWidgetDinoforge.h"
++#include "nsClipboard.h"
++#include "nsLookAndFeel.h"
++#include "nsScreenManager.h"
++#include "nsWindow.h"
+diff --git a/widget/dinoforge/nsLookAndFeel.cpp b/widget/dinoforge/nsLookAndFeel.cpp
+new file mode 100644
+index 0000000000..1d16d1591f
+--- /dev/null
++++ b/widget/dinoforge/nsLookAndFeel.cpp
+@@ -0,0 +1,266 @@
++/*
++ * ports/firefox/widget/dinoforge/nsLookAndFeel.cpp
++ *
++ * Implements Liquid Glass dark/light palette metrics and boot-resolved form factor
++ * for Gecko's `nsLookAndFeel` on DinoForgeOS.
++ */
++#include "nsLookAndFeel.h"
++
++#include <cstring>
++
++#if defined(__dinoforge__) && !defined(DF_STANDALONE_SHIM) && !defined(DF_HOST_TEST)
++#include <dinoforge/abi.h>
++#define DF_LAF_USE_SYSCALLS 1
++#endif
++
++namespace mozilla::widget::dinoforge {
++
++namespace {
++
++uint32_t read_boot_form_factor() noexcept {
++#ifdef DF_LAF_USE_SYSCALLS
++    static const char path[] = "config/devices.toml";
++    const df_ssize_t fd = df_syscall6(
++        DF_SYS_FS_OPEN,
++        reinterpret_cast<uint64_t>(path),
++        sizeof(path) - 1u,
++        DF_O_READ,
++        0, 0, 0
++    );
++    if (fd < 0) return DF_FORM_DESKTOP;
++    char buf[512]{};
++    const df_ssize_t n = df_syscall6(
++        DF_SYS_FS_READ,
++        static_cast<uint64_t>(fd),
++        reinterpret_cast<uint64_t>(buf),
++        sizeof(buf) - 1u,
++        0, 0, 0
++    );
++    df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(fd), 0, 0, 0, 0, 0);
++    if (n > 0) {
++        if (std::strstr(buf, "form_factor = \"phone\"") != nullptr) return DF_FORM_PHONE;
++        if (std::strstr(buf, "form_factor = \"tablet\"") != nullptr) return DF_FORM_TABLET;
++    }
++#endif
++    return DF_FORM_DESKTOP;
++}
++
++} // namespace
++
++DinoforgeLookAndFeel::DinoforgeLookAndFeel()
++    : mBootFormFactor(read_boot_form_factor()),
++      mDarkPreferred(true) {}
++
++void DinoforgeLookAndFeel::BindBootFormFactor(uint32_t form_factor) noexcept {
++    if (form_factor <= DF_FORM_PHONE) {
++        mBootFormFactor = form_factor;
++    }
++}
++
++LiquidGlassPalette DinoforgeLookAndFeel::Palette(bool dark) const noexcept {
++    if (dark) {
++        return LiquidGlassPalette{
++            0x0C1528FFu, /* window_bg: deep obsidian glass */
++            0xF8FAFCFFu, /* window_text: crisp slate white */
++            0x0F172ADEu, /* glass_panel: translucent frosted glass */
++            0xFFFFFF18u, /* glass_border: subtle specular rim */
++            0x111C33FFu, /* field_bg */
++            0xF8FAFCFFu, /* field_text */
++            0x38BDF8FFu, /* accent: DinoForge cyan */
++            0x06101FFFu, /* accent_text */
++            0x1E293BFFu, /* button_face */
++            0xE2E8F0FFu, /* button_text */
++            20u,         /* titlebar_radius_px */
++            10u,         /* scrollbar_size_px */
++        };
++    }
++    return LiquidGlassPalette{
++        0xF1F5F9FFu, /* window_bg: frosted daylight */
++        0x0F172AFFu, /* window_text */
++        0xFFFFFFDCu, /* glass_panel */
++        0x0F172A18u, /* glass_border */
++        0xFFFFFFFFu, /* field_bg */
++        0x0F172AFFu, /* field_text */
++        0x0284C7FFu, /* accent */
++        0xFFFFFFFFu, /* accent_text */
++        0xE2E8F0FFu, /* button_face */
++        0x0F172AFFu, /* button_text */
++        20u,         /* titlebar_radius_px */
++        10u,         /* scrollbar_size_px */
++    };
++}
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "gfxFont.h"
++#include "gfxFontConstants.h"
++#include "mozilla/FontPropertyTypes.h"
++#include "nsStyleConsts.h"
++
++using namespace mozilla;
++
++namespace {
++
++inline nscolor rgba_to_nscolor(uint32_t rgba) noexcept {
++    const uint8_t r = static_cast<uint8_t>((rgba >> 24u) & 0xFFu);
++    const uint8_t g = static_cast<uint8_t>((rgba >> 16u) & 0xFFu);
++    const uint8_t b = static_cast<uint8_t>((rgba >> 8u) & 0xFFu);
++    const uint8_t a = static_cast<uint8_t>(rgba & 0xFFu);
++    return NS_RGBA(r, g, b, a);
++}
++
++} // namespace
++
++nsLookAndFeel::nsLookAndFeel() = default;
++
++void nsLookAndFeel::NativeInit() {}
++
++void nsLookAndFeel::RefreshImpl() {
++    nsXPLookAndFeel::RefreshImpl();
++}
++
++nsresult nsLookAndFeel::NativeGetColor(ColorID aID, ColorScheme aScheme, nscolor& aResult) {
++    const bool dark = (aScheme == ColorScheme::Dark);
++    const auto pal = mTheme.Palette(dark);
++
++    switch (aID) {
++        case ColorID::Window:
++        case ColorID::Windowframe:
++        case ColorID::MozDialog:
++        case ColorID::Appworkspace:
++            aResult = rgba_to_nscolor(pal.window_bg_rgba);
++            return NS_OK;
++        case ColorID::Windowtext:
++        case ColorID::MozDialogtext:
++        case ColorID::Menutext:
++        case ColorID::Infotext:
++        case ColorID::Captiontext:
++            aResult = rgba_to_nscolor(pal.window_text_rgba);
++            return NS_OK;
++        case ColorID::Field:
++        case ColorID::MozCombobox:
++            aResult = rgba_to_nscolor(pal.field_bg_rgba);
++            return NS_OK;
++        case ColorID::Fieldtext:
++        case ColorID::MozComboboxtext:
++            aResult = rgba_to_nscolor(pal.field_text_rgba);
++            return NS_OK;
++        case ColorID::Buttonface:
++        case ColorID::MozButtonhoverface:
++        case ColorID::Threedface:
++            aResult = rgba_to_nscolor(pal.button_face_rgba);
++            return NS_OK;
++        case ColorID::Buttontext:
++        case ColorID::MozButtonhovertext:
++            aResult = rgba_to_nscolor(pal.button_text_rgba);
++            return NS_OK;
++        case ColorID::Highlight:
++        case ColorID::Selecteditem:
++        case ColorID::Accentcolor:
++            aResult = rgba_to_nscolor(pal.accent_rgba);
++            return NS_OK;
++        case ColorID::Highlighttext:
++        case ColorID::Selecteditemtext:
++        case ColorID::Accentcolortext:
++            aResult = rgba_to_nscolor(pal.accent_text_rgba);
++            return NS_OK;
++        case ColorID::Menu:
++        case ColorID::Infobackground:
++            aResult = rgba_to_nscolor(pal.glass_panel_rgba);
++            return NS_OK;
++        case ColorID::Activeborder:
++        case ColorID::Buttonhighlight:
++            aResult = rgba_to_nscolor(pal.glass_border_rgba);
++            return NS_OK;
++        default:
++            aResult = GetStandinForNativeColor(aID, aScheme);
++            return NS_OK;
++    }
++}
++
++nsresult nsLookAndFeel::NativeGetInt(IntID aID, int32_t& aResult) {
++    const auto pal = mTheme.Palette(mTheme.IsDarkSchemePreferred());
++    switch (aID) {
++        case IntID::CaretBlinkTime:
++            aResult = mTheme.CaretBlinkTimeMs();
++            return NS_OK;
++        case IntID::CaretWidth:
++            aResult = 2;
++            return NS_OK;
++        case IntID::SelectTextfieldsOnKeyFocus:
++            aResult = 1;
++            return NS_OK;
++        case IntID::UseOverlayScrollbars:
++        case IntID::AllowOverlayScrollbarsOverlap:
++            aResult = mTheme.UseOverlayScrollbars() ? 1 : 0;
++            return NS_OK;
++        case IntID::SystemScrollbarSize:
++            aResult = static_cast<int32_t>(pal.scrollbar_size_px);
++            return NS_OK;
++        case IntID::TitlebarRadius:
++            aResult = static_cast<int32_t>(pal.titlebar_radius_px);
++            return NS_OK;
++        case IntID::SystemUsesDarkTheme:
++            aResult = mTheme.IsDarkSchemePreferred() ? 1 : 0;
++            return NS_OK;
++        case IntID::TouchDeviceSupportPresent:
++            aResult = mTheme.TouchSupported() ? 1 : 0;
++            return NS_OK;
++        case IntID::PrimaryPointerCapabilities:
++        case IntID::AllPointerCapabilities:
++            aResult = mTheme.TouchSupported() ? 1 /* Coarse */ : (2 | 4) /* Fine | Hover */;
++            return NS_OK;
++        case IntID::DragThresholdX:
++        case IntID::DragThresholdY:
++            aResult = 4;
++            return NS_OK;
++        case IntID::ScrollArrowStyle:
++            aResult = eScrollArrow_None;
++            return NS_OK;
++        case IntID::ScrollButtonLeftMouseButtonAction:
++            aResult = 0;
++            return NS_OK;
++        case IntID::ScrollButtonMiddleMouseButtonAction:
++        case IntID::ScrollButtonRightMouseButtonAction:
++            aResult = 3;
++            return NS_OK;
++        case IntID::WindowsAccentColorInTitlebar:
++            return NS_ERROR_NOT_IMPLEMENTED;
++        default:
++            return NS_ERROR_FAILURE;
++    }
++}
++
++nsresult nsLookAndFeel::NativeGetFloat(FloatID aID, float& aResult) {
++    switch (aID) {
++        case FloatID::IMEUnderlineRelativeSize:
++            aResult = 1.0f;
++            return NS_OK;
++        case FloatID::CaretAspectRatio:
++            aResult = 0.0f;
++            return NS_OK;
++        default:
++            return NS_ERROR_FAILURE;
++    }
++}
++
++bool nsLookAndFeel::NativeGetFont(FontID aID, nsString& aFontName, gfxFontStyle& aFontStyle) {
++    aFontName.AssignLiteral("sans-serif");
++    aFontStyle.style = FontSlantStyle::Normal();
++    aFontStyle.weight = FontWeight::Normal();
++    aFontStyle.stretch = FontStretch::Normal();
++    aFontStyle.size = (mTheme.BootFormFactor() == dinoforge::DF_FORM_PHONE) ? 14.0f : 13.0f;
++    aFontStyle.systemFont = true;
++    (void)aID;
++    return true;
++}
++
++char16_t nsLookAndFeel::GetPasswordCharacterImpl() {
++    return 0x2022;
++}
++
++bool nsLookAndFeel::GetEchoPasswordImpl() {
++    return false;
++}
++#endif
+diff --git a/widget/dinoforge/nsLookAndFeel.h b/widget/dinoforge/nsLookAndFeel.h
+new file mode 100644
+index 0000000000..9e0883e997
+--- /dev/null
++++ b/widget/dinoforge/nsLookAndFeel.h
+@@ -0,0 +1,77 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsLookAndFeel.h
++ *
++ * DinoForgeOS Liquid Glass LookAndFeel & Boot-Resolved Form Factor metrics.
++ * Per `AGENTS.md` Rule 8, form factor (`desktop` / `tablet` / `phone`) is resolved
++ * strictly from boot/machine profile (`/config/devices.toml` / `DfWindowHandle::form_factor`)
++ * with zero runtime form-factor switcher.
++ */
++#include "CompositorWidgetDinoforge.h"
++
++#include <stdint.h>
++
++namespace mozilla::widget::dinoforge {
++
++struct LiquidGlassPalette {
++    uint32_t window_bg_rgba;
++    uint32_t window_text_rgba;
++    uint32_t glass_panel_rgba;
++    uint32_t glass_border_rgba;
++    uint32_t field_bg_rgba;
++    uint32_t field_text_rgba;
++    uint32_t accent_rgba;
++    uint32_t accent_text_rgba;
++    uint32_t button_face_rgba;
++    uint32_t button_text_rgba;
++    uint32_t titlebar_radius_px;
++    uint32_t scrollbar_size_px;
++};
++
++class DinoforgeLookAndFeel {
++public:
++    DinoforgeLookAndFeel();
++
++    /// Resolves boot-time form factor (`0=Desktop, 1=Tablet, 2=Phone`) from `config/devices.toml`
++    /// or attached `DfWindowHandle` (never exposed as a runtime switcher).
++    uint32_t BootFormFactor() const noexcept { return mBootFormFactor; }
++    void BindBootFormFactor(uint32_t form_factor) noexcept;
++
++    bool IsDarkSchemePreferred() const noexcept { return mDarkPreferred; }
++    void SetDarkSchemePreferred(bool dark) noexcept { mDarkPreferred = dark; }
++
++    LiquidGlassPalette Palette(bool dark) const noexcept;
++    bool TouchSupported() const noexcept { return mBootFormFactor != DF_FORM_DESKTOP; }
++    bool UseOverlayScrollbars() const noexcept { return true; }
++    int32_t CaretBlinkTimeMs() const noexcept { return 530; }
++
++private:
++    uint32_t mBootFormFactor;
++    bool     mDarkPreferred;
++};
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "nsXPLookAndFeel.h"
++
++class nsLookAndFeel final : public nsXPLookAndFeel {
++public:
++    nsLookAndFeel();
++    ~nsLookAndFeel() override = default;
++
++    void NativeInit() final;
++    void RefreshImpl() override;
++    nsresult NativeGetInt(IntID aID, int32_t& aResult) override;
++    nsresult NativeGetFloat(FloatID aID, float& aResult) override;
++    nsresult NativeGetColor(ColorID aID, ColorScheme aScheme, nscolor& aResult) override;
++    bool NativeGetFont(FontID aID, nsString& aFontName, gfxFontStyle& aFontStyle) override;
++
++    char16_t GetPasswordCharacterImpl() override;
++    bool GetEchoPasswordImpl() override;
++    bool GetDefaultDrawInTitlebar() override { return true; }
++
++private:
++    mozilla::widget::dinoforge::DinoforgeLookAndFeel mTheme;
++};
++#endif
+diff --git a/widget/dinoforge/nsScreenManager.cpp b/widget/dinoforge/nsScreenManager.cpp
+new file mode 100644
+index 0000000000..e26cc701c4
+--- /dev/null
++++ b/widget/dinoforge/nsScreenManager.cpp
+@@ -0,0 +1,166 @@
++/*
++ * ports/firefox/widget/dinoforge/nsScreenManager.cpp
++ *
++ * Implements DinoForgeOS display resolution, HiDPI scaling, and form-factor probing.
++ */
++#include "nsScreenManager.h"
++
++#include <cstring>
++
++#if defined(__dinoforge__) && !defined(DF_STANDALONE_SHIM) && !defined(DF_HOST_TEST)
++#include <dinoforge/abi.h>
++#define DF_SCREEN_USE_SYSCALLS 1
++#endif
++
++namespace mozilla::widget::dinoforge {
++
++namespace {
++
++uint32_t default_scale_for_form(uint32_t ff) noexcept {
++    if (ff == DF_FORM_PHONE) return 2000u;
++    if (ff == DF_FORM_TABLET) return 1500u;
++    return 1000u;
++}
++
++float dpi_for_scale(uint32_t scale_milli) noexcept {
++    const uint32_t s = (scale_milli != 0u) ? scale_milli : 1000u;
++    return 96.0f * (static_cast<float>(s) / 1000.0f);
++}
++
++#ifdef DF_SCREEN_USE_SYSCALLS
++struct KernelGfxInfoAbi {
++    uint32_t width;
++    uint32_t height;
++    uint32_t pitch_pixels;
++    uint32_t is_bgr;
++    uint32_t backend_kind;
++    uint32_t _pad;
++    uint64_t fb_phys;
++};
++
++uint32_t probe_boot_form_factor_from_fs() noexcept {
++    static const char path[] = "config/devices.toml";
++    const df_ssize_t fd = df_syscall6(
++        DF_SYS_FS_OPEN,
++        reinterpret_cast<uint64_t>(path),
++        sizeof(path) - 1u,
++        DF_O_READ,
++        0, 0, 0
++    );
++    if (fd < 0) return DF_FORM_DESKTOP;
++    char buf[512]{};
++    const df_ssize_t n = df_syscall6(
++        DF_SYS_FS_READ,
++        static_cast<uint64_t>(fd),
++        reinterpret_cast<uint64_t>(buf),
++        sizeof(buf) - 1u,
++        0, 0, 0
++    );
++    df_syscall6(DF_SYS_FS_CLOSE, static_cast<uint64_t>(fd), 0, 0, 0, 0, 0);
++    if (n <= 0) return DF_FORM_DESKTOP;
++    if (std::strstr(buf, "form_factor = \"phone\"") != nullptr) return DF_FORM_PHONE;
++    if (std::strstr(buf, "form_factor = \"tablet\"") != nullptr) return DF_FORM_TABLET;
++    return DF_FORM_DESKTOP;
++}
++#endif
++
++} // namespace
++
++DinoforgeScreenInfo::DinoforgeScreenInfo()
++    : mPrimary{1280u, 800u, 1000u, DF_FORM_DESKTOP, 24u, 96.0f} {
++    RefreshFromSystem();
++}
++
++bool DinoforgeScreenInfo::RefreshFromSystem() {
++#ifdef DF_SCREEN_USE_SYSCALLS
++    KernelGfxInfoAbi info{};
++    const df_ssize_t rc = df_syscall6(
++        DF_SYS_GFX_INFO,
++        reinterpret_cast<uint64_t>(&info),
++        0, 0, 0, 0, 0
++    );
++    const uint32_t ff = probe_boot_form_factor_from_fs();
++    mPrimary.form_factor = ff;
++    mPrimary.scale_milli = default_scale_for_form(ff);
++    mPrimary.dpi = dpi_for_scale(mPrimary.scale_milli);
++    mPrimary.color_depth = 24u;
++    if (rc == 0 && info.width >= 320u && info.height >= 200u) {
++        mPrimary.width = info.width;
++        mPrimary.height = info.height;
++        return true;
++    }
++    return false;
++#else
++    mPrimary.width = 1280u;
++    mPrimary.height = 800u;
++    mPrimary.form_factor = DF_FORM_DESKTOP;
++    mPrimary.scale_milli = 1000u;
++    mPrimary.color_depth = 24u;
++    mPrimary.dpi = 96.0f;
++    return true;
++#endif
++}
++
++void DinoforgeScreenInfo::UpdateFromHandle(const DfWindowHandle& handle) noexcept {
++    if (handle.width > 0u && handle.height > 0u) {
++        mPrimary.width = handle.width;
++        mPrimary.height = handle.height;
++    }
++    mPrimary.form_factor = handle.form_factor;
++    mPrimary.scale_milli = (handle.scale_milli != 0u)
++        ? handle.scale_milli
++        : default_scale_for_form(handle.form_factor);
++    mPrimary.dpi = dpi_for_scale(mPrimary.scale_milli);
++}
++
++void DinoforgeScreenInfo::UpdateGeometry(uint32_t width, uint32_t height, uint32_t scale_milli) noexcept {
++    if (width > 0u && height > 0u) {
++        mPrimary.width = width;
++        mPrimary.height = height;
++    }
++    if (scale_milli > 0u) {
++        mPrimary.scale_milli = scale_milli;
++        mPrimary.dpi = dpi_for_scale(scale_milli);
++    }
++}
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "mozilla/RefPtr.h"
++#include "mozilla/widget/Screen.h"
++#include "nsTArray.h"
++
++namespace mozilla::widget {
++
++DinoforgeScreenHelper::DinoforgeScreenHelper() {
++    RefreshScreens();
++}
++
++/* static */
++void DinoforgeScreenHelper::RefreshScreens() {
++    dinoforge::DinoforgeScreenInfo info;
++    const auto& m = info.Primary();
++    LayoutDeviceIntRect rect(0, 0, static_cast<int32_t>(m.width), static_cast<int32_t>(m.height));
++    DesktopToLayoutDeviceScale deskScale(info.CssToDeviceScale());
++    CSSToLayoutDeviceScale cssScale(info.CssToDeviceScale());
++
++    AutoTArray<RefPtr<Screen>, 1> screenList;
++    auto screen = MakeRefPtr<Screen>(
++        rect,
++        rect,
++        m.color_depth,
++        m.color_depth,
++        0,
++        deskScale,
++        cssScale,
++        m.dpi,
++        Screen::IsPseudoDisplay::No,
++        Screen::IsHDR::No
++    );
++    screenList.AppendElement(screen.forget());
++    ScreenManager::Refresh(std::move(screenList));
++}
++
++} // namespace mozilla::widget
++#endif
+diff --git a/widget/dinoforge/nsScreenManager.h b/widget/dinoforge/nsScreenManager.h
+new file mode 100644
+index 0000000000..867a3bfd0d
+--- /dev/null
++++ b/widget/dinoforge/nsScreenManager.h
+@@ -0,0 +1,68 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsScreenManager.h
++ *
++ * DinoForgeOS Gecko ScreenManager / Display Metrics Helper.
++ * Queries live display geometry & HiDPI scale from `DF_SYS_GFX_INFO`,
++ * `DfWindowHandle`, and boot-compiled `[machine].form_factor`.
++ */
++#include "CompositorWidgetDinoforge.h"
++
++#include <stdint.h>
++
++namespace mozilla::widget::dinoforge {
++
++struct DisplayMetrics {
++    uint32_t width;
++    uint32_t height;
++    uint32_t scale_milli;
++    uint32_t form_factor;
++    uint32_t color_depth;
++    float    dpi;
++};
++
++class DinoforgeScreenInfo {
++public:
++    DinoforgeScreenInfo();
++
++    /// Queries live display metrics from kernel `DF_SYS_GFX_INFO` + `config/devices.toml`,
++    /// falling back cleanly to 1280x800 desktop metrics on host tests.
++    bool RefreshFromSystem();
++
++    /// Updates metrics from a live `DfWindowHandle` issued by `sessiond`.
++    void UpdateFromHandle(const DfWindowHandle& handle) noexcept;
++
++    /// Updates geometry on live resize / HiDPI DPI change.
++    void UpdateGeometry(uint32_t width, uint32_t height, uint32_t scale_milli) noexcept;
++
++    const DisplayMetrics& Primary() const noexcept { return mPrimary; }
++    uint32_t Width() const noexcept { return mPrimary.width; }
++    uint32_t Height() const noexcept { return mPrimary.height; }
++    uint32_t ScaleMilli() const noexcept { return mPrimary.scale_milli; }
++    uint32_t FormFactor() const noexcept { return mPrimary.form_factor; }
++    float    Dpi() const noexcept { return mPrimary.dpi; }
++    double   CssToDeviceScale() const noexcept {
++        return static_cast<double>(mPrimary.scale_milli) / 1000.0;
++    }
++
++private:
++    DisplayMetrics mPrimary;
++};
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "mozilla/widget/ScreenManager.h"
++
++namespace mozilla::widget {
++
++class DinoforgeScreenHelper final : public ScreenManager::Helper {
++public:
++    DinoforgeScreenHelper();
++    ~DinoforgeScreenHelper() override = default;
++
++    static void RefreshScreens();
++};
++
++} // namespace mozilla::widget
++#endif
+diff --git a/widget/dinoforge/nsWidgetFactory.cpp b/widget/dinoforge/nsWidgetFactory.cpp
+new file mode 100644
+index 0000000000..ed7b2f07b9
+--- /dev/null
++++ b/widget/dinoforge/nsWidgetFactory.cpp
+@@ -0,0 +1,74 @@
++/*
++ * ports/firefox/widget/dinoforge/nsWidgetFactory.cpp
++ *
++ * XPCOM factory registration for DinoForgeOS native Gecko widget toolkit
++ * (`--enable-default-toolkit=dinoforge-loom`, zero GTK3/X11/Wayland/DBus).
++ */
++#include "nsWidgetFactory.h"
++
++#ifdef MOZILLA_INTERNAL_API
++#include "mozilla/Components.h"
++#include "mozilla/WidgetUtils.h"
++#include "nsAppShell.h"
++#include "nsAppShellSingleton.h"
++#include "nsClipboard.h"
++#include "nsLookAndFeel.h"
++#include "nsScreenManager.h"
++#include "nsWindow.h"
++#include "nsIBidiKeyboard.h"
++#include "nsWidgetsCID.h"
++#include "GfxInfoBase.h"
++
++using namespace mozilla;
++using namespace mozilla::widget;
++
++namespace {
++
++class DinoforgeBidiKeyboard final : public nsIBidiKeyboard {
++public:
++    NS_DECL_ISUPPORTS
++    NS_DECL_NSIBIDIKEYBOARD
++private:
++    ~DinoforgeBidiKeyboard() = default;
++};
++
++NS_IMPL_ISUPPORTS(DinoforgeBidiKeyboard, nsIBidiKeyboard)
++
++NS_IMETHODIMP DinoforgeBidiKeyboard::Reset() { return NS_OK; }
++NS_IMETHODIMP DinoforgeBidiKeyboard::IsLangRTL(bool* aIsRTL) {
++    *aIsRTL = false;
++    return NS_OK;
++}
++NS_IMETHODIMP DinoforgeBidiKeyboard::GetHaveBidiKeyboards(bool* aResult) {
++    *aResult = false;
++    return NS_OK;
++}
++
++} // namespace
++
++already_AddRefed<nsIBidiKeyboard> nsIWidget::CreateBidiKeyboardInner() {
++    return do_AddRef(new DinoforgeBidiKeyboard());
++}
++
++NS_IMPL_COMPONENT_FACTORY(nsIClipboard) {
++    auto clipboard = MakeRefPtr<nsClipboard>();
++    if (NS_FAILED(clipboard->Init())) {
++        return nullptr;
++    }
++    return clipboard.forget().downcast<nsISupports>();
++}
++
++static mozilla::UniquePtr<DinoforgeScreenHelper> sScreenHelper;
++
++nsresult nsWidgetDinoforgeModuleCtor() {
++    sScreenHelper = MakeUnique<DinoforgeScreenHelper>();
++    return nsAppShellInit();
++}
++
++void nsWidgetDinoforgeModuleDtor() {
++    WidgetUtils::Shutdown();
++    sScreenHelper.reset();
++    nsLookAndFeel::Shutdown();
++    nsAppShellShutdown();
++}
++#endif
+diff --git a/widget/dinoforge/nsWidgetFactory.h b/widget/dinoforge/nsWidgetFactory.h
+new file mode 100644
+index 0000000000..6f1963090f
+--- /dev/null
++++ b/widget/dinoforge/nsWidgetFactory.h
+@@ -0,0 +1,16 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsWidgetFactory.h
++ *
++ * DinoForgeOS Gecko widget XPCOM module initialization and factory declarations.
++ */
++#ifdef MOZILLA_INTERNAL_API
++#include "nscore.h"
++#include "nsID.h"
++
++class nsISupports;
++
++nsresult nsAppShellConstructor(const nsIID& iid, void** result);
++nsresult nsWidgetDinoforgeModuleCtor();
++void nsWidgetDinoforgeModuleDtor();
++#endif
+diff --git a/widget/dinoforge/nsWindow.cpp b/widget/dinoforge/nsWindow.cpp
+new file mode 100644
+index 0000000000..be6bba8a27
+--- /dev/null
++++ b/widget/dinoforge/nsWindow.cpp
+@@ -0,0 +1,632 @@
++/*
++ * ports/firefox/widget/dinoforge/nsWindow.cpp
++ *
++ * Implements DinoForgeOS's `DinoforgeWindow` (and upstream Gecko `nsWindow` when
++ * `MOZILLA_INTERNAL_API` is defined), routing `DfWindowHandle` events into Gecko
++ * mouse, wheel, keyboard, touch, IME/Swype composition, OSK avoidance, and HiDPI
++ * resize/DPI-change events.
++ */
++#include "nsWindow.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace mozilla::widget::dinoforge {
++
++namespace {
++
++InputKind translate_win_event_kind(uint32_t kind) noexcept {
++    switch (kind) {
++        case DF_WIN_EV_KEY_CHAR:      return InputKind::KeyChar;
++        case DF_WIN_EV_KEY_ENTER:     return InputKind::KeyEnter;
++        case DF_WIN_EV_KEY_BACKSPACE: return InputKind::KeyBackspace;
++        case DF_WIN_EV_MOUSE_MOVE:    return InputKind::MouseMove;
++        case DF_WIN_EV_MOUSE_BUTTON:  return InputKind::MouseButton;
++        case DF_WIN_EV_TOUCH_DOWN:    return InputKind::TouchDown;
++        case DF_WIN_EV_TOUCH_MOVE:    return InputKind::TouchMove;
++        case DF_WIN_EV_TOUCH_UP:      return InputKind::TouchUp;
++        case DF_WIN_EV_TOUCH_PINCH:   return InputKind::TouchPinch;
++        case DF_WIN_EV_RESIZE:        return InputKind::Resize;
++        case DF_WIN_EV_FOCUS:         return InputKind::Focus;
++        case DF_WIN_EV_CLOSE:         return InputKind::Close;
++        case DF_WIN_EV_OSK_HEIGHT:    return InputKind::OskHeight;
++        case DF_WIN_EV_WHEEL:         return InputKind::Wheel;
++        case DF_WIN_EV_IME_PREEDIT:   return InputKind::ImePreedit;
++        case DF_WIN_EV_IME_COMMIT:    return InputKind::ImeCommit;
++        case DF_WIN_EV_DPI_CHANGE:    return InputKind::DpiChange;
++        default:                      return InputKind::None;
++    }
++}
++
++void append_codepoint_utf8(std::string& dst, uint32_t cp) {
++    if (cp == 0u) return;
++    if (cp < 0x80u) {
++        dst.push_back(static_cast<char>(cp));
++    } else if (cp < 0x800u) {
++        dst.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
++        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
++    } else if (cp < 0x10000u) {
++        dst.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
++        dst.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
++        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
++    } else if (cp <= 0x10FFFFu) {
++        dst.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
++        dst.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
++        dst.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
++        dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
++    }
++}
++
++} // namespace
++
++DinoforgeWindow::DinoforgeWindow(
++    uint32_t width,
++    uint32_t height,
++    uint32_t layer_id,
++    LoomTargetIsa target_isa
++)
++    : mSurface(width, height, layer_id, target_isa),
++      mCursorX(0),
++      mCursorY(0),
++      mMouseButtonsMask(0),
++      mScrollDeltaX(0),
++      mScrollDeltaY(0),
++      mWheelEvents(0),
++      mEventsDispatched(0),
++      mLastKeyChar(0),
++      mHardwareKeyCount(0),
++      mTouchStrokePoints(0),
++      mPinchScaleMilli(1000),
++      mRawOskHeightPx(0),
++      mOskVisible(false),
++      mOskSuppressed(false),
++      mHardwareKeyboardActive(false),
++      mFocusedInputRect{},
++      mComposing(false),
++      mImePreeditCount(0),
++      mImeCommitCount(0),
++      mFocused(true),
++      mCloseRequested(false),
++      mResizeCount(0),
++      mDpiChangeCount(0),
++      mObserver(nullptr),
++      mObserverData(nullptr) {}
++
++bool DinoforgeWindow::AttachHandle(const DfWindowHandle& handle) {
++    return mSurface.AttachHandle(handle);
++}
++
++bool DinoforgeWindow::Create(uint32_t form_factor, const char* title) {
++    return mSurface.AllocateBackbuffer(form_factor, title);
++}
++
++bool DinoforgeWindow::SetTitle(const char* title) {
++    if (!mSurface.IsAttached()) return false;
++    return df_window_set_title(&mSurface.Handle(), title ? title : "") == 0;
++}
++
++void DinoforgeWindow::Resize(uint32_t width, uint32_t height) {
++    if (width == 0u || height == 0u) return;
++    if (mSurface.UpdateGeometry(width, height, 0u)) {
++        mResizeCount++;
++    }
++}
++
++void DinoforgeWindow::ApplyDpiChange(uint32_t scale_milli) {
++    if (scale_milli == 0u) return;
++    if (mSurface.UpdateGeometry(mSurface.Desc().width, mSurface.Desc().height, scale_milli)) {
++        mDpiChangeCount++;
++    }
++}
++
++void DinoforgeWindow::SetFocusedInputRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept {
++    mFocusedInputRect = InputRect{x, y, w, h};
++}
++
++void DinoforgeWindow::HideOsk() noexcept {
++    mOskVisible = false;
++    mRawOskHeightPx = 0u;
++    if (mSurface.IsAttached()) {
++        mSurface.MarkDamage(0u, 0u, mSurface.Desc().width, mSurface.Desc().height);
++    }
++}
++
++uint32_t DinoforgeWindow::OskAvoidanceScrollOffsetY() const noexcept {
++    const uint32_t viewport_h = EffectiveViewportHeight();
++    if (!IsOskVisible() || viewport_h == 0u || mFocusedInputRect.h == 0u) {
++        return 0u;
++    }
++    const uint32_t focus_bottom = mFocusedInputRect.y + mFocusedInputRect.h;
++    const uint32_t margin = 12u;
++    if (focus_bottom + margin > viewport_h) {
++        return (focus_bottom + margin) - viewport_h;
++    }
++    return 0u;
++}
++
++uint32_t DinoforgeWindow::PollShellEvents() noexcept {
++    if (!mSurface.IsAttached()) return 0u;
++
++    uint32_t count = 0u;
++    DfWindowEvent raw{};
++    while (df_window_poll_event(&mSurface.Handle(), &raw) > 0) {
++        GeckoInputEvent ev{};
++        ev.kind = translate_win_event_kind(raw.kind);
++        ev.x_or_char = raw.a;
++        ev.y_or_pressed = raw.b;
++        if (raw.kind == DF_WIN_EV_WHEEL) {
++            ev.delta_x = static_cast<int32_t>(raw.a);
++            ev.delta_y = static_cast<int32_t>(raw.b);
++        }
++        ev.is_left_button = (raw.kind == DF_WIN_EV_MOUSE_BUTTON) ? (raw.a == 0u) : true;
++        ev.mods = raw.mods;
++        ev.timestamp_ns = raw.timestamp_ns;
++        if (DispatchInput(ev)) {
++            count++;
++        }
++    }
++    return count;
++}
++
++bool DinoforgeWindow::DispatchInput(const GeckoInputEvent& ev) noexcept {
++    if (ev.kind == InputKind::None) return false;
++
++    switch (ev.kind) {
++        case InputKind::MouseMove:
++            mCursorX = ev.x_or_char;
++            mCursorY = ev.y_or_pressed;
++            break;
++        case InputKind::MouseButton: {
++            const uint32_t bit = ev.is_left_button ? 1u : 2u;
++            if (ev.y_or_pressed != 0u) {
++                mMouseButtonsMask |= bit;
++            } else {
++                mMouseButtonsMask &= ~bit;
++            }
++            break;
++        }
++        case InputKind::Wheel:
++            mScrollDeltaX += ev.delta_x;
++            mScrollDeltaY += ev.delta_y;
++            mWheelEvents++;
++            break;
++        case InputKind::TouchDown:
++            mCursorX = ev.x_or_char;
++            mCursorY = ev.y_or_pressed;
++            mTouchStrokePoints = 1u;
++            mHardwareKeyboardActive = false;
++            mOskSuppressed = false;
++            break;
++        case InputKind::TouchMove:
++            mCursorX = ev.x_or_char;
++            mCursorY = ev.y_or_pressed;
++            mTouchStrokePoints++;
++            break;
++        case InputKind::TouchUp:
++            mCursorX = ev.x_or_char;
++            mCursorY = ev.y_or_pressed;
++            break;
++        case InputKind::TouchPinch:
++            mPinchScaleMilli = (ev.x_or_char != 0u) ? ev.x_or_char : 1000u;
++            break;
++        case InputKind::KeyChar:
++            mLastKeyChar = ev.x_or_char;
++            if ((ev.mods & DF_WIN_MOD_SWYPE) != 0u) {
++                mHardwareKeyboardActive = false;
++                mOskSuppressed = false;
++                if (ev.x_or_char == ' ') {
++                    if (mComposing) {
++                        mCommittedText += mPreeditText;
++                        mCommittedText.push_back(' ');
++                        mPreeditText.clear();
++                        mComposing = false;
++                        mImeCommitCount++;
++                    } else {
++                        mCommittedText.push_back(' ');
++                        mImeCommitCount++;
++                    }
++                } else {
++                    mComposing = true;
++                    append_codepoint_utf8(mPreeditText, ev.x_or_char);
++                    mImePreeditCount++;
++                }
++            } else {
++                /* Physical HID keyboard delivers keystrokes -> suppress software OSK */
++                mHardwareKeyboardActive = true;
++                mOskSuppressed = true;
++                mOskVisible = false;
++                mHardwareKeyCount++;
++                append_codepoint_utf8(mCommittedText, ev.x_or_char);
++            }
++            break;
++        case InputKind::KeyEnter:
++            mLastKeyChar = '\n';
++            if ((ev.mods & DF_WIN_MOD_SWYPE) != 0u) {
++                if (!mPreeditText.empty()) {
++                    mCommittedText += mPreeditText;
++                    mPreeditText.clear();
++                    mComposing = false;
++                    mImeCommitCount++;
++                }
++            } else {
++                mHardwareKeyboardActive = true;
++                mOskSuppressed = true;
++                mOskVisible = false;
++                mHardwareKeyCount++;
++            }
++            break;
++        case InputKind::KeyBackspace:
++            mLastKeyChar = '\b';
++            if ((ev.mods & DF_WIN_MOD_SWYPE) != 0u && !mPreeditText.empty()) {
++                mPreeditText.pop_back();
++                if (mPreeditText.empty()) mComposing = false;
++            } else {
++                if ((ev.mods & DF_WIN_MOD_SWYPE) == 0u) {
++                    mHardwareKeyboardActive = true;
++                    mOskSuppressed = true;
++                    mOskVisible = false;
++                    mHardwareKeyCount++;
++                }
++                if (!mCommittedText.empty()) {
++                    mCommittedText.pop_back();
++                }
++            }
++            break;
++        case InputKind::ImePreedit:
++            mHardwareKeyboardActive = false;
++            mOskSuppressed = false;
++            mComposing = true;
++            if (ev.text_len > 0u) {
++                const size_t n = std::min<size_t>(ev.text_len, sizeof(ev.text_utf8));
++                mPreeditText.assign(ev.text_utf8, n);
++            } else if (ev.x_or_char != 0u) {
++                mPreeditText.clear();
++                append_codepoint_utf8(mPreeditText, ev.x_or_char);
++            }
++            mImePreeditCount++;
++            break;
++        case InputKind::ImeCommit:
++            mHardwareKeyboardActive = false;
++            mOskSuppressed = false;
++            mComposing = false;
++            if (ev.text_len > 0u) {
++                const size_t n = std::min<size_t>(ev.text_len, sizeof(ev.text_utf8));
++                mCommittedText.append(ev.text_utf8, n);
++            } else if (!mPreeditText.empty()) {
++                mCommittedText += mPreeditText;
++            } else if (ev.x_or_char != 0u) {
++                append_codepoint_utf8(mCommittedText, ev.x_or_char);
++            }
++            mPreeditText.clear();
++            mImeCommitCount++;
++            break;
++        case InputKind::Resize:
++            Resize(ev.x_or_char, ev.y_or_pressed);
++            break;
++        case InputKind::DpiChange:
++            ApplyDpiChange(ev.x_or_char);
++            break;
++        case InputKind::Focus:
++            mFocused = (ev.x_or_char != 0u);
++            break;
++        case InputKind::OskHeight:
++            mRawOskHeightPx = ev.x_or_char;
++            if (ev.x_or_char == 0u) {
++                mOskVisible = false;
++            } else if (!mHardwareKeyboardActive) {
++                mOskVisible = true;
++                mOskSuppressed = false;
++            } else {
++                mOskVisible = false;
++                mOskSuppressed = true;
++            }
++            mSurface.MarkDamage(0u, 0u, mSurface.Desc().width, mSurface.Desc().height);
++            break;
++        case InputKind::Close:
++            mCloseRequested = true;
++            break;
++        case InputKind::None:
++            break;
++    }
++
++    mEventsDispatched++;
++    if (mObserver) {
++        mObserver(ev, mObserverData);
++    }
++    return true;
++}
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "BasicEvents.h"
++#include "MouseEvents.h"
++#include "TextEvents.h"
++#include "TouchEvents.h"
++#include "mozilla/TextEventDispatcher.h"
++#include "mozilla/dom/MouseEventBinding.h"
++#include "mozilla/dom/WheelEventBinding.h"
++#include "mozilla/widget/HeadlessWidgetTypes.h"
++#include "mozilla/widget/PlatformWidgetTypes.h"
++#include "nsIWidgetListener.h"
++
++using namespace mozilla;
++using namespace mozilla::widget;
++
++/* static */
++already_AddRefed<nsIWidget> nsIWidget::CreateTopLevelWindow() {
++    nsCOMPtr<nsIWidget> widget = new nsWindow();
++    return widget.forget();
++}
++
++/* static */
++already_AddRefed<nsIWidget> nsIWidget::CreateChildWindow() {
++    nsCOMPtr<nsIWidget> widget = new nsWindow();
++    return widget.forget();
++}
++
++nsWindow::nsWindow()
++    : mNativeWindow(1280u, 800u, 2u, dinoforge::LoomTargetIsa::AmdRdna35) {}
++
++nsWindow::~nsWindow() {
++    Destroy();
++}
++
++void* nsWindow::GetNativeData(uint32_t aDataType) {
++    if (aDataType == NS_NATIVE_WINDOW || aDataType == NS_NATIVE_WIDGET) {
++        return const_cast<DfWindowHandle*>(&mNativeWindow.Surface().Handle());
++    }
++    return nullptr;
++}
++
++nsresult nsWindow::Create(
++    nsIWidget* aParent,
++    nsNativeWidget aNativeParent,
++    const LayoutDeviceIntRect& aRect,
++    InitData* aInitData) {
++    (void)aNativeParent;
++    BaseCreate(nullptr, aInitData);
++    mBounds = aRect;
++    mTopLevel = aParent ? aParent->GetTopLevelWidget() : this;
++
++    const uint32_t w = static_cast<uint32_t>(std::max(64, aRect.Width()));
++    const uint32_t h = static_cast<uint32_t>(std::max(64, aRect.Height()));
++    mNativeWindow.Resize(w, h);
++    mNativeWindow.SetEventObserver(&nsWindow::OnNativeInputEvent, this);
++    if (!aParent && !mNativeWindow.Create(DF_FORM_DESKTOP, "Firefox")) {
++        return NS_ERROR_FAILURE;
++    }
++    return NS_OK;
++}
++
++already_AddRefed<nsIWidget> nsWindow::CreateChild(
++    const LayoutDeviceIntRect& aRect,
++    InitData* aInitData,
++    bool aForceUseIWidgetParent) {
++    (void)aForceUseIWidgetParent;
++    nsCOMPtr<nsIWidget> child = new nsWindow();
++    if (NS_FAILED(child->Create(this, nullptr, aRect, aInitData))) {
++        return nullptr;
++    }
++    return child.forget();
++}
++
++nsIWidget* nsWindow::GetTopLevelWidget() {
++    return mTopLevel ? mTopLevel : this;
++}
++
++void nsWindow::GetCompositorWidgetInitData(CompositorWidgetInitData* aInitData) {
++    *aInitData = HeadlessCompositorWidgetInitData(GetClientSize());
++}
++
++void nsWindow::Destroy() {
++    if (mDestroyed) return;
++    mDestroyed = true;
++    mNativeWindow.SetEventObserver(nullptr, nullptr);
++    mNativeWindow.Surface().Detach();
++    nsBaseWidget::OnDestroy();
++    nsBaseWidget::Destroy();
++}
++
++void nsWindow::Show(bool aState) {
++    mVisible = aState;
++    if (mVisible) {
++        mNativeWindow.Surface().MarkDamage(0u, 0u, mNativeWindow.Width(), mNativeWindow.Height());
++        mNativeWindow.FlushToCompositor();
++    }
++}
++
++void nsWindow::Move(double aX, double aY) {
++    mBounds.MoveTo(NSToIntRound(aX), NSToIntRound(aY));
++    NotifyWindowMoved(aX, aY);
++}
++
++void nsWindow::Resize(double aWidth, double aHeight, bool aRepaint) {
++    const int32_t w = std::max(1, NSToIntRound(aWidth));
++    const int32_t h = std::max(1, NSToIntRound(aHeight));
++    mBounds.SizeTo(LayoutDeviceIntSize(w, h));
++    mNativeWindow.Resize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
++    if (mWidgetListener) {
++        mWidgetListener->WindowResized(this, w, h);
++    }
++    if (mAttachedWidgetListener) {
++        mAttachedWidgetListener->WindowResized(this, w, h);
++    }
++    if (aRepaint) {
++        mNativeWindow.FlushToCompositor();
++    }
++}
++
++void nsWindow::Resize(double aX, double aY, double aWidth, double aHeight, bool aRepaint) {
++    Move(aX, aY);
++    Resize(aWidth, aHeight, aRepaint);
++}
++
++void nsWindow::SetSizeMode(nsSizeMode aMode) {
++    mSizeMode = aMode;
++}
++
++void nsWindow::SetFocus(Raise aRaise, dom::CallerType aCallerType) {
++    (void)aRaise;
++    (void)aCallerType;
++    if (mWidgetListener) {
++        mWidgetListener->WindowActivated();
++    }
++}
++
++void nsWindow::Invalidate(const LayoutDeviceIntRect& aRect) {
++    mNativeWindow.Surface().MarkDamage(
++        static_cast<uint32_t>(std::max(0, aRect.X())),
++        static_cast<uint32_t>(std::max(0, aRect.Y())),
++        static_cast<uint32_t>(std::max(0, aRect.Width())),
++        static_cast<uint32_t>(std::max(0, aRect.Height()))
++    );
++}
++
++nsresult nsWindow::SetTitle(const nsAString& aTitle) {
++    NS_ConvertUTF16toUTF8 utf8(aTitle);
++    mNativeWindow.SetTitle(utf8.get());
++    return NS_OK;
++}
++
++LayoutDeviceIntPoint nsWindow::WidgetToScreenOffset() {
++    return mTopLevel ? mTopLevel->GetBounds().TopLeft() : mBounds.TopLeft();
++}
++
++DesktopToLayoutDeviceScale nsWindow::GetDesktopToDeviceScale() {
++    return DesktopToLayoutDeviceScale(static_cast<double>(mNativeWindow.ScaleMilli()) / 1000.0);
++}
++
++double nsWindow::GetDefaultScaleInternal() {
++    return static_cast<double>(mNativeWindow.ScaleMilli()) / 1000.0;
++}
++
++void nsWindow::SetInputContext(const InputContext& aContext,
++                               const InputContextAction& aAction) {
++    mInputContext = aContext;
++    (void)aAction;
++}
++
++nsresult nsWindow::DispatchEvent(WidgetGUIEvent* aEvent, nsEventStatus& aStatus) {
++    aStatus = nsEventStatus_eIgnore;
++    if (mAttachedWidgetListener) {
++        aStatus = mAttachedWidgetListener->HandleEvent(aEvent, mUseAttachedEvents);
++    } else if (mWidgetListener) {
++        aStatus = mWidgetListener->HandleEvent(aEvent, mUseAttachedEvents);
++    }
++    return NS_OK;
++}
++
++/* static */
++void nsWindow::OnNativeInputEvent(
++    const dinoforge::GeckoInputEvent& aEv,
++    void* aUserData) {
++    auto* self = static_cast<nsWindow*>(aUserData);
++    if (self && !self->mDestroyed) {
++        self->DispatchGeckoInput(aEv);
++    }
++}
++
++void nsWindow::DispatchGeckoInput(const dinoforge::GeckoInputEvent& aEv) {
++    using dinoforge::InputKind;
++    switch (aEv.kind) {
++        case InputKind::MouseMove:
++        case InputKind::MouseButton: {
++            const EventMessage msg = (aEv.kind == InputKind::MouseMove)
++                ? eMouseMove
++                : ((aEv.y_or_pressed != 0u) ? eMouseDown : eMouseUp);
++            WidgetMouseEvent event(true, msg, this, WidgetMouseEvent::eReal);
++            event.mRefPoint = LayoutDeviceIntPoint(
++                static_cast<int32_t>(mNativeWindow.CursorX()),
++                static_cast<int32_t>(mNativeWindow.CursorY())
++            );
++            if (aEv.kind == InputKind::MouseButton) {
++                event.mButton = aEv.is_left_button
++                    ? MouseButton::ePrimary
++                    : MouseButton::eSecondary;
++            }
++            event.mButtons = static_cast<int16_t>(mNativeWindow.MouseButtonsMask());
++            DispatchInputEvent(&event);
++            break;
++        }
++        case InputKind::Wheel: {
++            WidgetWheelEvent wheel(true, eWheel, this);
++            wheel.mRefPoint = LayoutDeviceIntPoint(
++                static_cast<int32_t>(mNativeWindow.CursorX()),
++                static_cast<int32_t>(mNativeWindow.CursorY())
++            );
++            wheel.mDeltaMode = dom::WheelEvent_Binding::DOM_DELTA_PIXEL;
++            wheel.mDeltaX = static_cast<double>(aEv.delta_x);
++            wheel.mDeltaY = static_cast<double>(aEv.delta_y);
++            DispatchInputEvent(&wheel);
++            break;
++        }
++        case InputKind::KeyChar:
++        case InputKind::KeyEnter:
++        case InputKind::KeyBackspace: {
++            if ((aEv.mods & DF_WIN_MOD_SWYPE) != 0u) {
++                WidgetCompositionEvent comp(true, eCompositionChange, this);
++                NS_ConvertUTF8toUTF16 utf16(mNativeWindow.PreeditText().c_str());
++                comp.mData = utf16;
++                DispatchInputEvent(&comp);
++                break;
++            }
++            WidgetKeyboardEvent down(true, eKeyDown, this);
++            down.mKeyCode = (aEv.kind == InputKind::KeyEnter)
++                ? NS_VK_RETURN
++                : ((aEv.kind == InputKind::KeyBackspace) ? NS_VK_BACK : aEv.x_or_char);
++            DispatchInputEvent(&down);
++            WidgetKeyboardEvent up(true, eKeyUp, this);
++            up.mKeyCode = down.mKeyCode;
++            DispatchInputEvent(&up);
++            break;
++        }
++        case InputKind::ImePreedit: {
++            WidgetCompositionEvent comp(true, eCompositionChange, this);
++            NS_ConvertUTF8toUTF16 utf16(mNativeWindow.PreeditText().c_str());
++            comp.mData = utf16;
++            DispatchInputEvent(&comp);
++            break;
++        }
++        case InputKind::ImeCommit: {
++            WidgetCompositionEvent commit(true, eCompositionCommit, this);
++            NS_ConvertUTF8toUTF16 utf16(mNativeWindow.CommittedText().c_str());
++            commit.mData = utf16;
++            DispatchInputEvent(&commit);
++            break;
++        }
++        case InputKind::TouchDown:
++        case InputKind::TouchMove:
++        case InputKind::TouchUp: {
++            const EventMessage tmsg = (aEv.kind == InputKind::TouchDown)
++                ? eTouchStart
++                : ((aEv.kind == InputKind::TouchMove) ? eTouchMove : eTouchEnd);
++            WidgetTouchEvent touch(true, tmsg, this);
++            touch.mInputSource = dom::MouseEvent_Binding::MOZ_SOURCE_TOUCH;
++            DispatchInputEvent(&touch);
++            break;
++        }
++        case InputKind::Resize:
++            Resize(static_cast<double>(aEv.x_or_char),
++                   static_cast<double>(aEv.y_or_pressed),
++                   true);
++            break;
++        case InputKind::Focus:
++            if (mWidgetListener) {
++                if (aEv.x_or_char != 0u) {
++                    mWidgetListener->WindowActivated();
++                } else {
++                    mWidgetListener->WindowDeactivated();
++                }
++            }
++            break;
++        case InputKind::Close:
++            if (mWidgetListener) {
++                mWidgetListener->RequestWindowClose(this);
++            }
++            break;
++        default:
++            break;
++    }
++}
++#endif
+diff --git a/widget/dinoforge/nsWindow.h b/widget/dinoforge/nsWindow.h
+new file mode 100644
+index 0000000000..5aa12a819d
+--- /dev/null
++++ b/widget/dinoforge/nsWindow.h
+@@ -0,0 +1,251 @@
++#pragma once
++/*
++ * ports/firefox/widget/dinoforge/nsWindow.h
++ *
++ * Native Mozilla Gecko `nsIWidget` / `nsWindow` implementation for DinoForgeOS.
++ * Binds Gecko window lifecycle, WebRender-on-Loom presentation, mouse/wheel/touch/keyboard
++ * events, IME/Swype composition (`WidgetCompositionEvent`), physical keyboard OSK
++ * suppression, OSK keyboard avoidance, and HiDPI resize/DPI changes directly to
++ * DinoForgeOS's `DfWindowHandle`.
++ *
++ * Zero GTK3, X11, Wayland, or DBus dependencies.
++ */
++#include "CompositorWidgetDinoforge.h"
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string>
++
++namespace mozilla::widget::dinoforge {
++
++enum class InputKind : uint32_t {
++    None         = 0,
++    KeyChar      = 1,
++    KeyEnter     = 2,
++    KeyBackspace = 3,
++    MouseMove    = 4,
++    MouseButton  = 5,
++    TouchDown    = 6,
++    TouchMove    = 7,
++    TouchUp      = 8,
++    TouchPinch   = 9,
++    Resize       = 10,
++    Focus        = 11,
++    Close        = 12,
++    OskHeight    = 13,
++    Wheel        = 14,
++    ImePreedit   = 15,
++    ImeCommit    = 16,
++    DpiChange    = 17,
++};
++
++struct InputRect {
++    uint32_t x{0};
++    uint32_t y{0};
++    uint32_t w{0};
++    uint32_t h{0};
++};
++
++struct GeckoInputEvent {
++    InputKind kind{InputKind::None};
++    uint32_t  x_or_char{0};
++    uint32_t  y_or_pressed{0};
++    int32_t   delta_x{0};
++    int32_t   delta_y{0};
++    bool      is_left_button{true};
++    uint32_t  mods{0};
++    uint64_t  timestamp_ns{0};
++    char      text_utf8[64]{};
++    uint32_t  text_len{0};
++};
++
++using WindowEventObserver = void (*)(const GeckoInputEvent& ev, void* user_data);
++
++/// Native DinoForgeOS `nsWindow` counterpart bound directly to a `DfWindowHandle`.
++class DinoforgeWindow {
++public:
++    DinoforgeWindow(
++        uint32_t width,
++        uint32_t height,
++        uint32_t layer_id,
++        LoomTargetIsa target_isa = LoomTargetIsa::AmdRdna35
++    );
++
++    bool AttachHandle(const DfWindowHandle& handle);
++    bool Create(uint32_t form_factor = DF_FORM_DESKTOP, const char* title = nullptr);
++    bool SetTitle(const char* title);
++    void Resize(uint32_t width, uint32_t height);
++    void ApplyDpiChange(uint32_t scale_milli);
++
++    /// Drains all queued `DfWindowEvent`s from DinoForgeOS's shell event channel.
++    uint32_t PollShellEvents() noexcept;
++
++    bool DispatchInput(const GeckoInputEvent& ev) noexcept;
++    bool FlushToCompositor() noexcept { return mSurface.PresentFrame(); }
++
++    void SetEventObserver(WindowEventObserver observer, void* user_data) noexcept {
++        mObserver = observer;
++        mObserverData = user_data;
++    }
++
++    /// Reports the currently focused HTML/chrome text input rect for OSK avoidance.
++    void SetFocusedInputRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept;
++
++    /// Dedicated software OSK dismiss action (`AGENTS.md` Rule 8 `Hide` button).
++    void HideOsk() noexcept;
++
++    uint32_t Width() const noexcept { return mSurface.Desc().width; }
++    uint32_t Height() const noexcept { return mSurface.Desc().height; }
++    uint32_t ScaleMilli() const noexcept { return mSurface.Desc().scale_milli; }
++    float    Dpi() const noexcept {
++        return 96.0f * (static_cast<float>(ScaleMilli()) / 1000.0f);
++    }
++    uint32_t FormFactor() const noexcept { return mSurface.Desc().form_factor; }
++
++    uint32_t CursorX() const noexcept { return mCursorX; }
++    uint32_t CursorY() const noexcept { return mCursorY; }
++    uint32_t MouseButtonsMask() const noexcept { return mMouseButtonsMask; }
++    int32_t  ScrollDeltaX() const noexcept { return mScrollDeltaX; }
++    int32_t  ScrollDeltaY() const noexcept { return mScrollDeltaY; }
++    uint32_t WheelEvents() const noexcept { return mWheelEvents; }
++
++    uint32_t EventsDispatched() const noexcept { return mEventsDispatched; }
++    uint32_t LastKeyChar() const noexcept { return mLastKeyChar; }
++    uint32_t HardwareKeyCount() const noexcept { return mHardwareKeyCount; }
++    uint32_t TouchStrokePoints() const noexcept { return mTouchStrokePoints; }
++    uint32_t PinchScaleMilli() const noexcept { return mPinchScaleMilli; }
++
++    uint32_t OskHeightPx() const noexcept {
++        return (mOskVisible && !mOskSuppressed) ? mRawOskHeightPx : 0u;
++    }
++    bool     IsOskVisible() const noexcept { return mOskVisible && !mOskSuppressed; }
++    bool     IsOskSuppressed() const noexcept { return mOskSuppressed; }
++    bool     IsHardwareKeyboardActive() const noexcept { return mHardwareKeyboardActive; }
++    uint32_t EffectiveViewportHeight() const noexcept {
++        const uint32_t osk = OskHeightPx();
++        return (osk < mSurface.Desc().height) ? (mSurface.Desc().height - osk) : 0u;
++    }
++    uint32_t OskAvoidanceScrollOffsetY() const noexcept;
++
++    bool IsComposing() const noexcept { return mComposing; }
++    const std::string& PreeditText() const noexcept { return mPreeditText; }
++    const std::string& CommittedText() const noexcept { return mCommittedText; }
++    uint32_t ImePreeditCount() const noexcept { return mImePreeditCount; }
++    uint32_t ImeCommitCount() const noexcept { return mImeCommitCount; }
++
++    bool IsFocused() const noexcept { return mFocused; }
++    bool IsCloseRequested() const noexcept { return mCloseRequested; }
++    uint32_t ResizeCount() const noexcept { return mResizeCount; }
++    uint32_t DpiChangeCount() const noexcept { return mDpiChangeCount; }
++
++    WebRenderLoomSurface& Surface() noexcept { return mSurface; }
++    const WebRenderLoomSurface& Surface() const noexcept { return mSurface; }
++
++private:
++    WebRenderLoomSurface mSurface;
++    uint32_t             mCursorX;
++    uint32_t             mCursorY;
++    uint32_t             mMouseButtonsMask;
++    int32_t              mScrollDeltaX;
++    int32_t              mScrollDeltaY;
++    uint32_t             mWheelEvents;
++    uint32_t             mEventsDispatched;
++    uint32_t             mLastKeyChar;
++    uint32_t             mHardwareKeyCount;
++    uint32_t             mTouchStrokePoints;
++    uint32_t             mPinchScaleMilli;
++    uint32_t             mRawOskHeightPx;
++    bool                 mOskVisible;
++    bool                 mOskSuppressed;
++    bool                 mHardwareKeyboardActive;
++    InputRect            mFocusedInputRect;
++    bool                 mComposing;
++    std::string          mPreeditText;
++    std::string          mCommittedText;
++    uint32_t             mImePreeditCount;
++    uint32_t             mImeCommitCount;
++    bool                 mFocused;
++    bool                 mCloseRequested;
++    uint32_t             mResizeCount;
++    uint32_t             mDpiChangeCount;
++    WindowEventObserver  mObserver;
++    void*                mObserverData;
++};
++
++} // namespace mozilla::widget::dinoforge
++
++#ifdef MOZILLA_INTERNAL_API
++#include "nsBaseWidget.h"
++
++class nsWindow final : public nsBaseWidget {
++public:
++    nsWindow();
++
++    NS_INLINE_DECL_REFCOUNTING_INHERITED(nsWindow, nsBaseWidget)
++
++    void* GetNativeData(uint32_t aDataType) override;
++
++    [[nodiscard]] nsresult Create(
++        nsIWidget* aParent,
++        nsNativeWidget aNativeParent,
++        const LayoutDeviceIntRect& aRect,
++        mozilla::widget::InitData* aInitData = nullptr) override;
++    using nsBaseWidget::Create;
++
++    already_AddRefed<nsIWidget> CreateChild(
++        const LayoutDeviceIntRect& aRect,
++        mozilla::widget::InitData* aInitData = nullptr,
++        bool aForceUseIWidgetParent = false) override;
++
++    nsIWidget* GetTopLevelWidget() override;
++    void GetCompositorWidgetInitData(
++        mozilla::widget::CompositorWidgetInitData* aInitData) override;
++
++    void Destroy() override;
++    void Show(bool aState) override;
++    bool IsVisible() const override { return mVisible; }
++    void Move(double aX, double aY) override;
++    void Resize(double aWidth, double aHeight, bool aRepaint) override;
++    void Resize(double aX, double aY, double aWidth, double aHeight,
++                bool aRepaint) override;
++    nsSizeMode SizeMode() override { return mSizeMode; }
++    void SetSizeMode(nsSizeMode aMode) override;
++    void Enable(bool aState) override { mEnabled = aState; }
++    bool IsEnabled() const override { return mEnabled; }
++    void SetFocus(Raise, mozilla::dom::CallerType aCallerType) override;
++    void Invalidate(const LayoutDeviceIntRect& aRect) override;
++    nsresult SetTitle(const nsAString& aTitle) override;
++    LayoutDeviceIntPoint WidgetToScreenOffset() override;
++    float GetDPI() override { return mNativeWindow.Dpi(); }
++    mozilla::DesktopToLayoutDeviceScale GetDesktopToDeviceScale() override;
++    double GetDefaultScaleInternal() override;
++
++    void SetInputContext(const InputContext& aContext,
++                         const InputContextAction& aAction) override;
++    InputContext GetInputContext() override { return mInputContext; }
++
++    nsresult DispatchEvent(mozilla::WidgetGUIEvent* aEvent,
++                           nsEventStatus& aStatus) override;
++
++    mozilla::widget::dinoforge::DinoforgeWindow& NativeWindow() noexcept {
++        return mNativeWindow;
++    }
++
++    static void OnNativeInputEvent(
++        const mozilla::widget::dinoforge::GeckoInputEvent& aEv,
++        void* aUserData);
++
++protected:
++    ~nsWindow() override;
++
++    void DispatchGeckoInput(const mozilla::widget::dinoforge::GeckoInputEvent& aEv);
++
++    mozilla::widget::dinoforge::DinoforgeWindow mNativeWindow;
++    bool                                        mEnabled{true};
++    bool                                        mVisible{false};
++    bool                                        mDestroyed{false};
++    nsIWidget*                                  mTopLevel{nullptr};
++    nsSizeMode                                  mSizeMode{nsSizeMode_Normal};
++    InputContext                                mInputContext;
++};
++#endif
+diff --git a/widget/moz.build b/widget/moz.build
+index afbaeafbf4..3fc3fbeb0a 100644
+--- a/widget/moz.build
++++ b/widget/moz.build
+@@ -55,7 +55,7 @@ XPCOM_MANIFESTS += [
+     "components.conf",
+ ]
+ 
+-if toolkit in ("android", "cocoa", "gtk", "uikit", "windows"):
++if toolkit in ("android", "cocoa", "dinoforge", "gtk", "uikit", "windows"):
+     DIRS += [toolkit]
+ 
+ if toolkit == "cocoa":

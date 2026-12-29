@@ -1,0 +1,134 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../../.." && pwd)"
+TARGETS_DIR="$REPO_ROOT/ports/firefox/targets"
+
+if [ -n "${DINOFORGE_REAL_RUSTC:-}" ]; then
+  REAL_RUSTC="$DINOFORGE_REAL_RUSTC"
+else
+  REAL_RUSTC="$(command -v rustc)"
+fi
+
+USE_DINO=0
+DINO_ARCH=""
+PANIC_ABORT=0
+HAS_SYSROOT=0
+HAS_UNSTABLE=0
+
+new_args=""
+skip_next=0
+prev=""
+
+# Scan and rewrite --target <arch>-unknown-dinoforge -> custom JSON path
+for arg in "$@"; do
+  if [ "$prev" = "--target" ]; then
+    case "$arg" in
+      aarch64-unknown-dinoforge)
+        USE_DINO=1
+        DINO_ARCH="aarch64"
+        arg="$TARGETS_DIR/aarch64-unknown-dinoforge.json"
+        ;;
+      x86_64-unknown-dinoforge)
+        USE_DINO=1
+        DINO_ARCH="x86_64"
+        arg="$TARGETS_DIR/x86_64-unknown-dinoforge.json"
+        ;;
+      *aarch64-unknown-dinoforge.json)
+        USE_DINO=1
+        DINO_ARCH="aarch64"
+        ;;
+      *x86_64-unknown-dinoforge.json)
+        USE_DINO=1
+        DINO_ARCH="x86_64"
+        ;;
+    esac
+  else
+    case "$arg" in
+      --target=aarch64-unknown-dinoforge)
+        USE_DINO=1
+        DINO_ARCH="aarch64"
+        arg="--target=$TARGETS_DIR/aarch64-unknown-dinoforge.json"
+        ;;
+      --target=x86_64-unknown-dinoforge)
+        USE_DINO=1
+        DINO_ARCH="x86_64"
+        arg="--target=$TARGETS_DIR/x86_64-unknown-dinoforge.json"
+        ;;
+      --target=*aarch64-unknown-dinoforge.json)
+        USE_DINO=1
+        DINO_ARCH="aarch64"
+        ;;
+      --target=*x86_64-unknown-dinoforge.json)
+        USE_DINO=1
+        DINO_ARCH="x86_64"
+        ;;
+      --sysroot|--sysroot=*)
+        HAS_SYSROOT=1
+        ;;
+      panic=abort)
+        PANIC_ABORT=1
+        ;;
+      -Cpanic=abort)
+        PANIC_ABORT=1
+        ;;
+      unstable-options)
+        HAS_UNSTABLE=1
+        ;;
+    esac
+  fi
+  prev="$arg"
+done
+
+if [ "$USE_DINO" -eq 0 ]; then
+  exec "$REAL_RUSTC" "$@"
+fi
+
+# Rebuild positional arguments cleanly with rewritten target JSON.
+set -- "$@"
+count="$#"
+i=0
+prev=""
+while [ "$i" -lt "$count" ]; do
+  arg="$1"
+  shift
+  if [ "$prev" = "--target" ]; then
+    case "$arg" in
+      aarch64-unknown-dinoforge)
+        arg="$TARGETS_DIR/aarch64-unknown-dinoforge.json"
+        ;;
+      x86_64-unknown-dinoforge)
+        arg="$TARGETS_DIR/x86_64-unknown-dinoforge.json"
+        ;;
+    esac
+  else
+    case "$arg" in
+      --target=aarch64-unknown-dinoforge)
+        arg="--target=$TARGETS_DIR/aarch64-unknown-dinoforge.json"
+        ;;
+      --target=x86_64-unknown-dinoforge)
+        arg="--target=$TARGETS_DIR/x86_64-unknown-dinoforge.json"
+        ;;
+    esac
+  fi
+  prev="$arg"
+  set -- "$@" "$arg"
+  i=$((i + 1))
+done
+
+if [ "$PANIC_ABORT" -eq 1 ]; then
+  RUST_SYSROOT="$REPO_ROOT/target/sm-rust-sysroot/abort"
+else
+  RUST_SYSROOT="$REPO_ROOT/target/sm-rust-sysroot/unwind"
+fi
+
+if [ "$HAS_UNSTABLE" -eq 0 ]; then
+  set -- -Z unstable-options "$@"
+fi
+
+if [ "$HAS_SYSROOT" -eq 0 ] && [ -d "$RUST_SYSROOT" ]; then
+  set -- --sysroot "$RUST_SYSROOT" "$@"
+fi
+
+exec "$REAL_RUSTC" "$@"

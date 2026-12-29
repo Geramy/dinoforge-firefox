@@ -1,26 +1,3980 @@
-From: DinoForgeOS Project <dev@dinoforge.os>
-Subject: [PATCH 3/4] gfx/wr: wire webrender-loom Loom GPU shader backend
-
-Replaces GL/EGL/ANGLE shader compilation in WebRender with DinoForgeOS's
-`webrender-loom` crate (`.loom` -> `.lbin` multi-ISA compiler + tiled BGRA8 pipeline).
-
----
- gfx/wr/webrender/Cargo.toml | 9 +++++++++
- 1 file changed, 9 insertions(+)
-
 diff --git a/gfx/wr/webrender/Cargo.toml b/gfx/wr/webrender/Cargo.toml
-index 111111111111..222222222222 100644
+index c526acda31..2297cf0b4a 100644
 --- a/gfx/wr/webrender/Cargo.toml
 +++ b/gfx/wr/webrender/Cargo.toml
-@@ -18,6 +18,10 @@ sw_compositor = []
- capture = ["webrender_api/serialize", "ron", "serde", "png"]
- replay = ["webrender_api/deserialize", "ron", "serde"]
+@@ -20,6 +20,7 @@ static_freetype = ["glyph_rasterizer/static_freetype"]
+ leak_checks = []
+ gecko = ["firefox-on-glean", "glean", "glyph_rasterizer/gecko"]
+ sw_compositor = ["swgl"]
 +dinoforge_loom = ["dep:webrender-loom"]
  
- [dependencies]
+ [build-dependencies]
+ build-parallel = "0.1.2"
+@@ -57,6 +58,10 @@ firefox-on-glean = { version = "0.1.0", optional = true }
+ swgl = { path = "../swgl", optional = true }
+ topological-sort = "0.1"
+ peek-poke = { version = "0.3", path = "../peek-poke" }
 +webrender-loom = { path = "../webrender-loom", optional = true }
 +
 +[target.'cfg(target_os = "dinoforge")'.dependencies]
 +webrender-loom = { path = "../webrender-loom" }
--- 
-2.47.0
+ 
+ [dev-dependencies]
+ mozangle = "0.3.3"
+diff --git a/gfx/wr/webrender/build.rs b/gfx/wr/webrender/build.rs
+index 1a1d2ac46a..cb13166fb2 100644
+--- a/gfx/wr/webrender/build.rs
++++ b/gfx/wr/webrender/build.rs
+@@ -347,7 +347,16 @@ fn main() -> Result<(), std::io::Error> {
+ 
+     write_unoptimized_shaders(glsl_files, &mut shader_file)?;
+     writeln!(shader_file, "")?;
+-    write_optimized_shaders(&res_dir, &mut shader_file, &out_dir)?;
++    let use_loom = env::var_os("CARGO_FEATURE_DINOFORGE_LOOM").is_some()
++        || env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("dinoforge");
++    if use_loom {
++        writeln!(
++            shader_file,
++            "  pub static ref OPTIMIZED_SHADERS: HashMap<(ShaderVersion, &'static str), OptimizedSourceWithDigest> = HashMap::new();"
++        )?;
++    } else {
++        write_optimized_shaders(&res_dir, &mut shader_file, &out_dir)?;
++    }
+     writeln!(shader_file, "}}")?;
+ 
+     Ok(())
+diff --git a/gfx/wr/webrender/src/device/loom_device.rs b/gfx/wr/webrender/src/device/loom_device.rs
+new file mode 100644
+index 0000000000..0000000000
+--- /dev/null
++++ b/gfx/wr/webrender/src/device/loom_device.rs
+@@ -0,0 +1,3870 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++//! DinoForgeOS WebRender-on-Loom GPU Device Backend (`device/loom_device.rs`).
++//!
++//! Replaces OpenGL/EGL/ANGLE shader compilation and rendering inside `gfx/wr/webrender`
++//! with direct `.loom` -> `.lbin` compilation via `webrender-loom` + `runtime-loom-compiler`
++//! (`RDNA`, `Apple AGX`, `Adreno 810/830`, `Maxwell GM20B`, and `CpuTileFallback`),
++//! DMA/VMO texture atlases, render-target passes, timeline fence synchronization, and
++//! damage rect presentation to `DfWindowHandle`.
++
++use super::super::shader_source::UNOPTIMIZED_SHADERS;
++use api::units::*;
++use api::{
++    BoolParameter, CrashAnnotator, ImageBufferKind, ImageDescriptor, ImageFormat, ImageRendering,
++    IntParameter, MixBlendMode, Parameter, VoidPtrToSizeFn,
++};
++use crate::internal_types::{FastHashMap, RenderTargetInfo, Swizzle, SwizzleSettings};
++use crate::render_api::MemoryReport;
++use euclid::default::Transform3D;
++use gleam::gl;
++use malloc_size_of::MallocSizeOfOps;
++use std::borrow::Cow;
++use std::cell::{Cell, RefCell};
++use std::marker::PhantomData;
++use std::mem;
++use std::num::NonZeroUsize;
++use std::ops::Add;
++use std::os::raw::c_void;
++use std::path::PathBuf;
++use std::rc::Rc;
++use std::slice;
++use std::sync::Arc;
++use webrender_build::shader::{
++    ProgramSourceDigest, ShaderKind as WrBuildShaderKind, shader_source_from_file,
++};
++use webrender_loom::{
++    CompiledShaderBinary, DfWindowHandleAbi, DfWindowPresentAbi, DisplayCommand, LoomBlendState,
++    LoomDevice as CoreLoomDevice, LoomDrawBatch, LoomTargetIsa, LoomTextureId,
++    MixBlendMode as LoomMixBlend, RenderTargetId, ShaderKind as LoomShaderKind,
++    TextureFormat as LoomTextureFormat, bgra8, compile_shader,
++};
++
++/// Sequence number for frames, as tracked by the Loom device layer.
++#[derive(Debug, Copy, Clone, PartialEq, Ord, Eq, PartialOrd)]
++#[cfg_attr(feature = "capture", derive(Serialize))]
++#[cfg_attr(feature = "replay", derive(Deserialize))]
++pub struct GpuFrameId(usize);
++
++impl GpuFrameId {
++    pub fn new(value: usize) -> Self {
++        GpuFrameId(value)
++    }
++}
++
++impl Add<usize> for GpuFrameId {
++    type Output = GpuFrameId;
++
++    fn add(self, other: usize) -> GpuFrameId {
++        GpuFrameId(self.0 + other)
++    }
++}
++
++pub struct TextureSlot(pub usize);
++
++#[repr(u32)]
++pub enum DepthFunction {
++    Always = gl::ALWAYS,
++    Less = gl::LESS,
++    LessEqual = gl::LEQUAL,
++}
++
++#[repr(u32)]
++#[derive(Copy, Clone, Debug, Eq, PartialEq)]
++#[cfg_attr(feature = "capture", derive(Serialize))]
++#[cfg_attr(feature = "replay", derive(Deserialize))]
++pub enum TextureFilter {
++    Nearest,
++    Linear,
++    Trilinear,
++}
++
++#[derive(Clone, Debug)]
++#[cfg_attr(feature = "capture", derive(Serialize))]
++#[cfg_attr(feature = "replay", derive(Deserialize))]
++pub struct TextureFormatPair<T> {
++    pub internal: T,
++    pub external: T,
++}
++
++impl<T: Copy> From<T> for TextureFormatPair<T> {
++    fn from(value: T) -> Self {
++        TextureFormatPair {
++            internal: value,
++            external: value,
++        }
++    }
++}
++
++#[derive(Debug)]
++pub enum VertexAttributeKind {
++    F32,
++    U8Norm,
++    U16Norm,
++    I32,
++    U16,
++}
++
++#[derive(Debug)]
++pub struct VertexAttribute {
++    pub name: &'static str,
++    pub count: u32,
++    pub kind: VertexAttributeKind,
++}
++
++#[derive(Debug)]
++pub struct VertexDescriptor {
++    pub vertex_attributes: &'static [VertexAttribute],
++    pub instance_attributes: &'static [VertexAttribute],
++}
++
++#[derive(Debug, Clone)]
++pub enum UploadMethod {
++    Immediate,
++    PixelBuffer(VertexUsageHint),
++}
++
++pub unsafe trait Texel: Copy + Default {
++    fn image_format() -> ImageFormat;
++}
++
++unsafe impl Texel for u8 {
++    fn image_format() -> ImageFormat {
++        ImageFormat::R8
++    }
++}
++
++pub fn get_gl_target(target: ImageBufferKind) -> gl::GLuint {
++    match target {
++        ImageBufferKind::Texture2D => gl::TEXTURE_2D,
++        ImageBufferKind::TextureRect => gl::TEXTURE_RECTANGLE,
++        ImageBufferKind::TextureExternal | ImageBufferKind::TextureExternalBT709 => {
++            gl::TEXTURE_EXTERNAL_OES
++        }
++    }
++}
++
++pub fn from_gl_target(target: gl::GLuint) -> ImageBufferKind {
++    match target {
++        gl::TEXTURE_2D => ImageBufferKind::Texture2D,
++        gl::TEXTURE_RECTANGLE => ImageBufferKind::TextureRect,
++        gl::TEXTURE_EXTERNAL_OES => ImageBufferKind::TextureExternal,
++        _ => ImageBufferKind::Texture2D,
++    }
++}
++
++pub fn get_unoptimized_shader_source(
++    shader_name: &str,
++    base_path: Option<&PathBuf>,
++) -> Cow<'static, str> {
++    if let Some(ref base) = base_path {
++        let shader_path = base.join(&format!("{}.glsl", shader_name));
++        Cow::Owned(shader_source_from_file(&shader_path))
++    } else if let Some(s) = UNOPTIMIZED_SHADERS.get(shader_name) {
++        Cow::Borrowed(s.source)
++    } else {
++        Cow::Borrowed("")
++    }
++}
++
++pub struct Stream<'a> {
++    #[allow(dead_code)]
++    attributes: &'a [VertexAttribute],
++    #[allow(dead_code)]
++    vbo: VBOId,
++}
++
++pub struct VBO<V> {
++    id: gl::GLuint,
++    allocated_count: Cell<usize>,
++    data: RefCell<Vec<u8>>,
++    marker: PhantomData<V>,
++}
++
++impl<V> VBO<V> {
++    pub fn allocated_count(&self) -> usize {
++        self.allocated_count.get()
++    }
++
++    pub fn stream_with<'a>(&self, attributes: &'a [VertexAttribute]) -> Stream<'a> {
++        Stream {
++            attributes,
++            vbo: VBOId(self.id),
++        }
++    }
++}
++
++#[cfg_attr(feature = "replay", derive(Clone))]
++#[derive(Debug)]
++pub struct ExternalTexture {
++    #[allow(dead_code)]
++    id: gl::GLuint,
++    #[allow(dead_code)]
++    target: gl::GLuint,
++    uv_rect: TexelRect,
++    #[allow(dead_code)]
++    image_rendering: ImageRendering,
++}
++
++impl ExternalTexture {
++    pub fn new(
++        id: u32,
++        target: ImageBufferKind,
++        uv_rect: TexelRect,
++        image_rendering: ImageRendering,
++    ) -> Self {
++        ExternalTexture {
++            id,
++            target: get_gl_target(target),
++            uv_rect,
++            image_rendering,
++        }
++    }
++
++    #[cfg(feature = "replay")]
++    pub fn internal_id(&self) -> gl::GLuint {
++        self.id
++    }
++
++    pub fn get_uv_rect(&self) -> TexelRect {
++        self.uv_rect
++    }
++}
++
++bitflags! {
++    #[derive(Default, Debug, Copy, PartialEq, Eq, Clone, PartialOrd, Ord, Hash)]
++    pub struct TextureFlags: u32 {
++        const IS_SHARED_TEXTURE_CACHE = 1 << 0;
++    }
++}
++
++/// WebRender Texture backed by a Loom zero-copy DMA/VMO atlas (`LoomTextureId`).
++pub struct Texture {
++    id: gl::GLuint,
++    loom_tex_id: LoomTextureId,
++    #[allow(dead_code)]
++    render_target_id: Option<RenderTargetId>,
++    target: gl::GLuint,
++    size: DeviceIntSize,
++    format: ImageFormat,
++    filter: TextureFilter,
++    flags: TextureFlags,
++    fbo: Option<FBOId>,
++    fbo_with_depth: Option<FBOId>,
++    last_frame_used: GpuFrameId,
++}
++
++impl Texture {
++    pub fn get_dimensions(&self) -> DeviceIntSize {
++        self.size
++    }
++
++    pub fn get_format(&self) -> ImageFormat {
++        self.format
++    }
++
++    pub fn get_filter(&self) -> TextureFilter {
++        self.filter
++    }
++
++    pub fn get_target(&self) -> ImageBufferKind {
++        from_gl_target(self.target)
++    }
++
++    pub fn supports_depth(&self) -> bool {
++        self.fbo_with_depth.is_some()
++    }
++
++    pub fn last_frame_used(&self) -> GpuFrameId {
++        self.last_frame_used
++    }
++
++    pub fn used_in_frame(&self, frame_id: GpuFrameId) -> bool {
++        self.last_frame_used == frame_id
++    }
++
++    pub fn is_render_target(&self) -> bool {
++        self.fbo.is_some()
++    }
++
++    pub fn used_recently(&self, current_frame_id: GpuFrameId, threshold: usize) -> bool {
++        self.last_frame_used + threshold >= current_frame_id
++    }
++
++    pub fn flags(&self) -> &TextureFlags {
++        &self.flags
++    }
++
++    pub fn flags_mut(&mut self) -> &mut TextureFlags {
++        &mut self.flags
++    }
++
++    pub fn size_in_bytes(&self) -> usize {
++        let bpp = self.format.bytes_per_pixel() as usize;
++        bpp * (self.size.width as usize) * (self.size.height as usize)
++    }
++
++    pub fn loom_texture_id(&self) -> LoomTextureId {
++        self.loom_tex_id
++    }
++
++    #[cfg(feature = "replay")]
++    pub fn into_external(mut self) -> ExternalTexture {
++        let ext = ExternalTexture {
++            id: self.id,
++            target: self.target,
++            uv_rect: TexelRect::new(0.0, 0.0, self.size.width as f32, self.size.height as f32),
++            image_rendering: ImageRendering::Auto,
++        };
++        self.id = 0;
++        ext
++    }
++}
++
++/// Compiled WebRender `.loom` -> `.lbin` shader program handle.
++pub struct Program {
++    #[allow(dead_code)]
++    id: gl::GLuint,
++    shader_kind: LoomShaderKind,
++    compiled: CompiledShaderBinary,
++    #[allow(dead_code)]
++    base_filename: &'static str,
++    is_fast_path: bool,
++    is_glyph_transform: bool,
++    is_initialized: bool,
++}
++
++impl Program {
++    pub fn is_initialized(&self) -> bool {
++        self.is_initialized
++    }
++
++    pub fn compiled_lbin(&self) -> &CompiledShaderBinary {
++        &self.compiled
++    }
++
++    pub fn shader_kind(&self) -> LoomShaderKind {
++        self.shader_kind
++    }
++}
++
++pub struct CustomVAO {
++    #[allow(dead_code)]
++    id: gl::GLuint,
++}
++
++pub struct VAO {
++    id: gl::GLuint,
++    vertex_bytes: RefCell<Vec<u8>>,
++    instance_bytes: RefCell<Vec<u8>>,
++    index_bytes: RefCell<Vec<u8>>,
++    vertex_count: Cell<u32>,
++    instance_count: Cell<u32>,
++    index_count: Cell<u32>,
++    #[allow(dead_code)]
++    owns_vertices_and_indices: bool,
++}
++
++#[derive(Debug)]
++pub struct PBO {
++    #[allow(dead_code)]
++    id: gl::GLuint,
++    reserved_size: usize,
++    staging: Vec<u8>,
++}
++
++impl PBO {
++    pub fn get_reserved_size(&self) -> usize {
++        self.reserved_size
++    }
++}
++
++pub struct BoundPBO<'a> {
++    #[allow(dead_code)]
++    device: &'a mut Device,
++    pub data: &'a [u8],
++}
++
++#[derive(PartialEq, Eq, Hash, Debug, Copy, Clone)]
++pub struct FBOId(pub gl::GLuint);
++
++#[derive(PartialEq, Eq, Hash, Debug, Copy, Clone)]
++pub struct RBOId(pub gl::GLuint);
++
++#[derive(PartialEq, Eq, Hash, Debug, Copy, Clone)]
++pub struct VBOId(pub gl::GLuint);
++
++#[derive(Clone, Debug)]
++pub struct ProgramSourceInfo {
++    #[allow(dead_code)]
++    base_filename: &'static str,
++    #[allow(dead_code)]
++    features: Vec<&'static str>,
++    #[allow(dead_code)]
++    digest: ProgramSourceDigest,
++}
++
++#[cfg_attr(feature = "serialize_program", derive(Deserialize, Serialize))]
++pub struct ProgramBinary {
++    bytes: Vec<u8>,
++    #[allow(dead_code)]
++    format: gl::GLenum,
++    source_digest: ProgramSourceDigest,
++}
++
++impl ProgramBinary {
++    pub fn source_digest(&self) -> &ProgramSourceDigest {
++        &self.source_digest
++    }
++}
++
++pub trait ProgramCacheObserver {
++    fn save_shaders_to_disk(&self, entries: Vec<Arc<ProgramBinary>>);
++    fn set_startup_shaders(&self, entries: Vec<Arc<ProgramBinary>>);
++    fn try_load_shader_from_disk(
++        &self,
++        digest: &ProgramSourceDigest,
++        program_cache: &Rc<ProgramCache>,
++    );
++    fn notify_program_binary_failed(&self, program_binary: &Arc<ProgramBinary>);
++}
++
++pub struct ProgramCache {
++    entries: RefCell<FastHashMap<ProgramSourceDigest, Arc<ProgramBinary>>>,
++    #[allow(dead_code)]
++    program_cache_handler: Option<Box<dyn ProgramCacheObserver>>,
++}
++
++impl ProgramCache {
++    pub fn new(program_cache_observer: Option<Box<dyn ProgramCacheObserver>>) -> Rc<Self> {
++        Rc::new(ProgramCache {
++            entries: RefCell::new(FastHashMap::default()),
++            program_cache_handler: program_cache_observer,
++        })
++    }
++
++    #[cfg(feature = "serialize_program")]
++    pub fn load_program_binary(&self, program_binary: Arc<ProgramBinary>) {
++        let digest = program_binary.source_digest.clone();
++        self.entries.borrow_mut().insert(digest, program_binary);
++    }
++
++    pub fn report_memory(&self, op: VoidPtrToSizeFn) -> usize {
++        self.entries
++            .borrow()
++            .values()
++            .map(|e| unsafe { op(e.bytes.as_ptr() as *const c_void) })
++            .sum()
++    }
++}
++
++#[derive(Debug, Copy, Clone)]
++pub enum VertexUsageHint {
++    Static,
++    Dynamic,
++    Stream,
++}
++
++#[derive(Copy, Clone, Debug)]
++pub struct UniformLocation(pub gl::GLint);
++
++impl UniformLocation {
++    pub const INVALID: Self = UniformLocation(-1);
++}
++
++pub struct Capabilities {
++    pub supports_multisampling: bool,
++    pub supports_copy_image_sub_data: bool,
++    pub supports_color_buffer_float: bool,
++    pub supports_buffer_storage: bool,
++    pub supports_advanced_blend_equation: bool,
++    pub supports_dual_source_blending: bool,
++    pub supports_khr_debug: bool,
++    pub supports_texture_swizzle: bool,
++    pub supports_nonzero_pbo_offsets: bool,
++    pub supports_texture_usage: bool,
++    pub supports_render_target_partial_update: bool,
++    pub supports_shader_storage_object: bool,
++    pub requires_batched_texture_uploads: Option<bool>,
++    pub supports_alpha_target_clears: bool,
++    pub requires_alpha_target_full_clear: bool,
++    pub prefers_clear_scissor: bool,
++    pub supports_render_target_invalidate: bool,
++    pub supports_r8_texture_upload: bool,
++    pub supports_qcom_tiled_rendering: bool,
++    pub uses_native_clip_mask: bool,
++    pub uses_native_antialiasing: bool,
++    pub supports_image_external_essl3: bool,
++    pub requires_vao_rebind_after_orphaning: bool,
++    pub renderer_name: String,
++}
++
++#[derive(Clone, Debug)]
++pub enum ShaderError {
++    Compilation(String, String),
++    Link(String, String),
++}
++
++#[derive(Copy, Clone, Debug)]
++pub enum StrideAlignment {
++    Bytes(NonZeroUsize),
++    Pixels(NonZeroUsize),
++}
++
++impl StrideAlignment {
++    pub fn num_bytes(&self, format: ImageFormat) -> NonZeroUsize {
++        match *self {
++            StrideAlignment::Bytes(bytes) => bytes,
++            StrideAlignment::Pixels(pixels) => {
++                NonZeroUsize::new(pixels.get() * format.bytes_per_pixel() as usize).unwrap()
++            }
++        }
++    }
++}
++
++pub struct FormatDesc {
++    pub internal: gl::GLenum,
++    pub external: gl::GLuint,
++    pub read: gl::GLuint,
++    pub pixel_type: gl::GLuint,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub enum DrawTarget {
++    Default {
++        rect: FramebufferIntRect,
++        total_size: FramebufferIntSize,
++        surface_origin_is_top_left: bool,
++    },
++    Texture {
++        dimensions: DeviceIntSize,
++        with_depth: bool,
++        fbo_id: FBOId,
++        id: gl::GLuint,
++        target: gl::GLuint,
++    },
++    External {
++        fbo: FBOId,
++        size: FramebufferIntSize,
++    },
++    NativeSurface {
++        offset: DeviceIntPoint,
++        external_fbo_id: u32,
++        dimensions: DeviceIntSize,
++    },
++}
++
++impl DrawTarget {
++    pub fn new_default(size: DeviceIntSize, surface_origin_is_top_left: bool) -> Self {
++        let total_size = FramebufferIntSize::new(size.width, size.height);
++        DrawTarget::Default {
++            rect: total_size.into(),
++            total_size,
++            surface_origin_is_top_left,
++        }
++    }
++
++    pub fn is_default(&self) -> bool {
++        matches!(*self, DrawTarget::Default { .. })
++    }
++
++    pub fn from_texture(texture: &Texture, with_depth: bool) -> Self {
++        let fbo_id = if with_depth {
++            texture.fbo_with_depth.unwrap_or(FBOId(texture.id))
++        } else {
++            texture.fbo.unwrap_or(FBOId(texture.id))
++        };
++        DrawTarget::Texture {
++            dimensions: texture.size,
++            with_depth,
++            fbo_id,
++            id: texture.id,
++            target: texture.target,
++        }
++    }
++
++    pub fn dimensions(&self) -> DeviceIntSize {
++        match *self {
++            DrawTarget::Default { total_size, .. } => {
++                DeviceIntSize::new(total_size.width, total_size.height)
++            }
++            DrawTarget::Texture { dimensions, .. } => dimensions,
++            DrawTarget::External { size, .. } => size.cast_unit(),
++            DrawTarget::NativeSurface { dimensions, .. } => dimensions,
++        }
++    }
++
++    pub fn offset(&self) -> DeviceIntPoint {
++        match *self {
++            DrawTarget::NativeSurface { offset, .. } => offset,
++            _ => DeviceIntPoint::zero(),
++        }
++    }
++
++    pub fn to_framebuffer_rect(&self, device_rect: DeviceIntRect) -> FramebufferIntRect {
++        let mut fb_rect = FramebufferIntRect::from_untyped(&device_rect.to_untyped());
++        if let DrawTarget::Default {
++            ref rect,
++            surface_origin_is_top_left,
++            ..
++        } = *self
++        {
++            if !surface_origin_is_top_left {
++                let w = fb_rect.width();
++                let h = fb_rect.height();
++                fb_rect.min.x += rect.min.x;
++                fb_rect.min.y = rect.max.y - fb_rect.max.y;
++                fb_rect.max.x = fb_rect.min.x + w;
++                fb_rect.max.y = fb_rect.min.y + h;
++            }
++        }
++        fb_rect
++    }
++
++    pub fn surface_origin_is_top_left(&self) -> bool {
++        match *self {
++            DrawTarget::Default {
++                surface_origin_is_top_left,
++                ..
++            } => surface_origin_is_top_left,
++            _ => true,
++        }
++    }
++
++    pub fn build_scissor_rect(&self, scissor_rect: Option<DeviceIntRect>) -> FramebufferIntRect {
++        let dimensions = self.dimensions();
++        match scissor_rect {
++            Some(scissor_rect) => match *self {
++                DrawTarget::Default { ref rect, .. } => self
++                    .to_framebuffer_rect(scissor_rect)
++                    .intersection(rect)
++                    .unwrap_or_else(FramebufferIntRect::zero),
++                DrawTarget::NativeSurface { offset, .. } => {
++                    let fb = self.to_framebuffer_rect(scissor_rect);
++                    FramebufferIntRect::from_origin_and_size(
++                        FramebufferIntPoint::new(fb.min.x - offset.x, fb.min.y - offset.y),
++                        fb.size(),
++                    )
++                }
++                _ => self.to_framebuffer_rect(scissor_rect),
++            },
++            None => FramebufferIntRect::from_size(FramebufferIntSize::new(
++                dimensions.width,
++                dimensions.height,
++            )),
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++pub enum ReadTarget {
++    Default,
++    Texture { fbo_id: FBOId },
++    External { fbo: FBOId },
++    NativeSurface { fbo_id: FBOId, offset: DeviceIntPoint },
++}
++
++impl ReadTarget {
++    pub fn from_texture(texture: &Texture) -> Self {
++        ReadTarget::Texture {
++            fbo_id: texture.fbo.unwrap_or(FBOId(texture.id)),
++        }
++    }
++}
++
++impl From<DrawTarget> for ReadTarget {
++    fn from(t: DrawTarget) -> Self {
++        match t {
++            DrawTarget::Default { .. } => ReadTarget::Default,
++            DrawTarget::NativeSurface {
++                external_fbo_id,
++                offset,
++                ..
++            } => ReadTarget::NativeSurface {
++                fbo_id: FBOId(external_fbo_id),
++                offset,
++            },
++            DrawTarget::Texture { fbo_id, .. } => ReadTarget::Texture { fbo_id },
++            DrawTarget::External { fbo, .. } => ReadTarget::External { fbo },
++        }
++    }
++}
++
++/// Real WebRender-on-Loom GPU Device replacing OpenGL/EGL/ANGLE in `gfx/wr/webrender`.
++pub struct Device {
++    gl: Rc<dyn gl::Gl>,
++    loom: CoreLoomDevice,
++    capabilities: Capabilities,
++    upload_method: UploadMethod,
++    batched_upload_threshold: i32,
++    use_batched_texture_uploads: bool,
++    use_draw_calls_for_texture_copy: bool,
++    max_texture_size: i32,
++    frame_id: GpuFrameId,
++    next_handle_id: u32,
++    bound_shader: Option<LoomShaderKind>,
++    bound_shader_name: &'static str,
++    bound_program_fast_path: bool,
++    bound_program_glyph_transform: bool,
++    bound_draw_target: DrawTarget,
++    bound_read_target: ReadTarget,
++    bound_textures: [LoomTextureId; 12],
++    bound_swizzles: [u8; 12],
++    bound_vao_id: Option<gl::GLuint>,
++    bound_vao_vertices: Vec<u8>,
++    bound_vao_instances: Vec<u8>,
++    bound_vao_indices: Vec<u8>,
++    bound_vao_vertex_count: u32,
++    bound_vao_instance_count: u32,
++    bound_vao_index_count: u32,
++    current_transform: RefCell<Transform3D<f32>>,
++    current_texture_size: Cell<DeviceSize>,
++    current_blend_mode: u32,
++    blend_enabled: bool,
++    fbo_to_loom_tex: FastHashMap<u32, LoomTextureId>,
++    gl_id_to_loom_tex: FastHashMap<u32, LoomTextureId>,
++    vbo_bytes: FastHashMap<u32, Vec<u8>>,
++    custom_vao_vbos: FastHashMap<u32, Vec<u32>>,
++    bound_custom_vao_id: Option<u32>,
++    active_scissor: Option<FramebufferIntRect>,
++    surface_origin_is_top_left: bool,
++    inside_frame: bool,
++    last_present: Option<DfWindowPresentAbi>,
++    pub textures_created: u32,
++    pub textures_deleted: u32,
++}
++
++impl Device {
++    pub fn new(
++        gl: Rc<dyn gl::Gl>,
++        _crash_annotator: Option<Box<dyn CrashAnnotator>>,
++        _resource_override_path: Option<PathBuf>,
++        _use_optimized_shaders: bool,
++        upload_method: UploadMethod,
++        batched_upload_threshold: i32,
++        _cached_programs: Option<Rc<ProgramCache>>,
++        _allow_texture_storage_support: bool,
++        _allow_texture_swizzling: bool,
++        _dump_shader_source: Option<String>,
++        surface_origin_is_top_left: bool,
++        _panic_on_gl_error: bool,
++    ) -> Device {
++        let isa = std::env::var("DINOFORGE_LOOM_ISA")
++            .ok()
++            .and_then(|s| LoomTargetIsa::from_isa_str(&s))
++            .unwrap_or(LoomTargetIsa::AmdRdna35);
++
++        let mut loom = CoreLoomDevice::new(1280, 720, isa);
++        let _ = loom.compile_all_programs();
++
++        let capabilities = Capabilities {
++            supports_multisampling: false,
++            supports_copy_image_sub_data: true,
++            supports_color_buffer_float: false,
++            supports_buffer_storage: true,
++            supports_advanced_blend_equation: true,
++            supports_dual_source_blending: true,
++            supports_khr_debug: false,
++            supports_texture_swizzle: true,
++            supports_nonzero_pbo_offsets: true,
++            supports_texture_usage: true,
++            supports_render_target_partial_update: true,
++            supports_shader_storage_object: true,
++            requires_batched_texture_uploads: Some(false),
++            supports_alpha_target_clears: true,
++            requires_alpha_target_full_clear: false,
++            prefers_clear_scissor: true,
++            supports_render_target_invalidate: true,
++            supports_r8_texture_upload: true,
++            supports_qcom_tiled_rendering: matches!(
++                isa,
++                LoomTargetIsa::QcomAdreno810 | LoomTargetIsa::QcomAdreno830
++            ),
++            uses_native_clip_mask: false,
++            uses_native_antialiasing: false,
++            supports_image_external_essl3: false,
++            requires_vao_rebind_after_orphaning: false,
++            renderer_name: format!("DinoForgeOS Loom GPU ({})", isa.isa_str()),
++        };
++
++        Device {
++            gl,
++            loom,
++            capabilities,
++            upload_method,
++            batched_upload_threshold,
++            use_batched_texture_uploads: false,
++            use_draw_calls_for_texture_copy: false,
++            max_texture_size: 16384,
++            frame_id: GpuFrameId::new(0),
++            next_handle_id: 1,
++            bound_shader: None,
++            bound_shader_name: "",
++            bound_program_fast_path: false,
++            bound_program_glyph_transform: false,
++            bound_draw_target: DrawTarget::new_default(
++                DeviceIntSize::new(1280, 720),
++                surface_origin_is_top_left,
++            ),
++            bound_read_target: ReadTarget::Default,
++            bound_textures: [LoomTextureId(0); 12],
++            bound_swizzles: [0; 12],
++            bound_vao_id: None,
++            bound_vao_vertices: Vec::new(),
++            bound_vao_instances: Vec::new(),
++            bound_vao_indices: Vec::new(),
++            bound_vao_vertex_count: 0,
++            bound_vao_instance_count: 0,
++            bound_vao_index_count: 0,
++            current_transform: RefCell::new(Transform3D::identity()),
++            current_texture_size: Cell::new(DeviceSize::new(0.0, 0.0)),
++            current_blend_mode: 0,
++            blend_enabled: false,
++            fbo_to_loom_tex: FastHashMap::default(),
++            gl_id_to_loom_tex: FastHashMap::default(),
++            vbo_bytes: FastHashMap::default(),
++            custom_vao_vbos: FastHashMap::default(),
++            bound_custom_vao_id: None,
++            active_scissor: None,
++            surface_origin_is_top_left,
++            inside_frame: false,
++            last_present: None,
++            textures_created: 0,
++            textures_deleted: 0,
++        }
++    }
++
++    pub fn loom_device(&self) -> &CoreLoomDevice {
++        &self.loom
++    }
++
++    pub fn loom_device_mut(&mut self) -> &mut CoreLoomDevice {
++        &mut self.loom
++    }
++
++    pub fn attach_df_window_handle(&mut self, handle: DfWindowHandleAbi) {
++        self.loom.attach_window_handle(handle);
++    }
++
++    pub fn last_present(&self) -> Option<DfWindowPresentAbi> {
++        self.last_present
++    }
++
++    pub fn gl(&self) -> &dyn gl::Gl {
++        &*self.gl
++    }
++
++    pub fn rc_gl(&self) -> &Rc<dyn gl::Gl> {
++        &self.gl
++    }
++
++    pub fn set_parameter(&mut self, param: &Parameter) {
++        match param {
++            Parameter::Bool(BoolParameter::BatchedUploads, v) => {
++                self.use_batched_texture_uploads = *v;
++            }
++            Parameter::Bool(BoolParameter::DrawCallsForTextureCopy, v) => {
++                self.use_draw_calls_for_texture_copy = *v;
++            }
++            Parameter::Int(IntParameter::BatchedUploadThreshold, v) => {
++                self.batched_upload_threshold = *v;
++            }
++            _ => {}
++        }
++    }
++
++    pub fn clamp_max_texture_size(&mut self, size: i32) {
++        self.max_texture_size = self.max_texture_size.min(size);
++    }
++
++    pub fn max_texture_size(&self) -> i32 {
++        self.max_texture_size
++    }
++
++    pub fn max_depth_ids(&self) -> i32 {
++        1 << 22
++    }
++
++    pub fn ortho_near_plane(&self) -> f32 {
++        -1000000.0
++    }
++
++    pub fn ortho_far_plane(&self) -> f32 {
++        1000000.0
++    }
++
++    pub fn get_capabilities(&self) -> &Capabilities {
++        &self.capabilities
++    }
++
++    pub fn supports_extension(&self, _ext: &str) -> bool {
++        false
++    }
++
++    pub fn preferred_color_formats(&self) -> TextureFormatPair<ImageFormat> {
++        TextureFormatPair::from(ImageFormat::BGRA8)
++    }
++
++    pub fn swizzle_settings(&self) -> Option<SwizzleSettings> {
++        Some(SwizzleSettings {
++            bgra8_sampling_swizzle: Swizzle::Rgba,
++        })
++    }
++
++    pub fn surface_origin_is_top_left(&self) -> bool {
++        self.surface_origin_is_top_left
++    }
++
++    pub fn upload_method(&self) -> &UploadMethod {
++        &self.upload_method
++    }
++
++    pub fn use_batched_texture_uploads(&self) -> bool {
++        self.use_batched_texture_uploads
++    }
++
++    pub fn use_draw_calls_for_texture_copy(&self) -> bool {
++        self.use_draw_calls_for_texture_copy
++    }
++
++    pub fn batched_upload_threshold(&self) -> i32 {
++        self.batched_upload_threshold
++    }
++
++    pub fn required_pbo_stride(&self) -> StrideAlignment {
++        StrideAlignment::Bytes(NonZeroUsize::new(4).unwrap())
++    }
++
++    pub fn reset_state(&mut self) {
++        self.bound_shader = None;
++        self.bound_shader_name = "";
++        self.bound_program_fast_path = false;
++        self.bound_program_glyph_transform = false;
++        self.active_scissor = None;
++        self.bound_textures = [LoomTextureId(0); 12];
++        self.bound_swizzles = [0; 12];
++        self.bound_vao_id = None;
++        self.bound_vao_vertices.clear();
++        self.bound_vao_instances.clear();
++        self.bound_vao_indices.clear();
++        self.bound_vao_vertex_count = 0;
++        self.bound_vao_instance_count = 0;
++        self.bound_vao_index_count = 0;
++        *self.current_transform.borrow_mut() = Transform3D::identity();
++        self.current_texture_size.set(DeviceSize::new(0.0, 0.0));
++        self.current_blend_mode = 0;
++        self.blend_enabled = false;
++    }
++
++    pub fn begin_frame(&mut self) -> GpuFrameId {
++        self.inside_frame = true;
++        self.frame_id = self.frame_id + 1;
++        self.loom.begin_frame();
++        self.frame_id
++    }
++
++    pub fn end_frame(&mut self) {
++        self.inside_frame = false;
++        let stride = self
++            .loom
++            .window_handle()
++            .map_or(self.loom.swapchain_width().max(1), |h| {
++                h.stride_pixels.max(h.width)
++            });
++        let (_stats, present) = self.loom.end_frame_and_present(None, stride);
++        self.last_present = present;
++    }
++
++    pub fn create_program_linked(
++        &mut self,
++        base_filename: &'static str,
++        features: &[&'static str],
++        descriptor: &VertexDescriptor,
++    ) -> Result<Program, ShaderError> {
++        let mut p = self.create_program(base_filename, features)?;
++        self.link_program(&mut p, descriptor)?;
++        Ok(p)
++    }
++
++    pub fn create_program(
++        &mut self,
++        base_filename: &'static str,
++        features: &[&'static str],
++    ) -> Result<Program, ShaderError> {
++        let shader_kind = LoomShaderKind::from_wr_name(base_filename).unwrap_or(LoomShaderKind::PsQuad);
++        let compiled = compile_shader(shader_kind, self.loom.target_isa()).map_err(|e| {
++            ShaderError::Compilation(base_filename.to_string(), e.message)
++        })?;
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        Ok(Program {
++            id,
++            shader_kind,
++            compiled,
++            base_filename,
++            is_fast_path: features.contains(&"FAST_PATH"),
++            is_glyph_transform: features.contains(&"GLYPH_TRANSFORM"),
++            is_initialized: false,
++        })
++    }
++
++    pub fn link_program(
++        &mut self,
++        program: &mut Program,
++        _descriptor: &VertexDescriptor,
++    ) -> Result<(), ShaderError> {
++        program.is_initialized = true;
++        Ok(())
++    }
++
++    pub fn bind_program(&mut self, program: &Program) -> bool {
++        self.bound_shader = Some(program.shader_kind);
++        self.bound_shader_name = program.base_filename;
++        self.bound_program_fast_path = program.is_fast_path;
++        self.bound_program_glyph_transform = program.is_glyph_transform;
++        program.is_initialized
++    }
++
++    pub fn delete_program(&mut self, _program: Program) {}
++
++    pub fn bind_shader_samplers<S>(&mut self, _program: &Program, _bindings: &[(&'static str, S)])
++    where
++        S: Into<TextureSlot> + Copy,
++    {
++    }
++
++    pub fn get_uniform_location(&self, _program: &Program, _name: &str) -> UniformLocation {
++        UniformLocation(0)
++    }
++
++    pub fn set_uniforms(&self, _program: &Program, transform: &Transform3D<f32>) {
++        *self.current_transform.borrow_mut() = *transform;
++    }
++
++    pub fn set_shader_texture_size(&self, _program: &Program, texture_size: DeviceSize) {
++        self.current_texture_size.set(texture_size);
++    }
++
++    pub fn create_texture(
++        &mut self,
++        target: ImageBufferKind,
++        format: ImageFormat,
++        width: i32,
++        height: i32,
++        filter: TextureFilter,
++        render_target: Option<RenderTargetInfo>,
++    ) -> Texture {
++        let w = width.max(1) as u32;
++        let h = height.max(1) as u32;
++        let loom_fmt = match format {
++            ImageFormat::R8 => LoomTextureFormat::R8,
++            ImageFormat::RGBAF32 | ImageFormat::RGBAI32 => LoomTextureFormat::Rgba32F,
++            ImageFormat::RGBA8 => LoomTextureFormat::Rgba8,
++            _ => LoomTextureFormat::Bgra8,
++        };
++        let loom_tex_id = self.loom.alloc_texture_atlas(w, h, loom_fmt);
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        self.textures_created += 1;
++        self.gl_id_to_loom_tex.insert(id, loom_tex_id);
++        let rt_id = if render_target.is_some() {
++            self.loom.register_fbo_target(id, loom_tex_id, w, h);
++            Some(RenderTargetId(id))
++        } else {
++            None
++        };
++        let fbo = render_target.map(|_| FBOId(id));
++        if fbo.is_some() {
++            self.fbo_to_loom_tex.insert(id, loom_tex_id);
++        }
++        let fbo_with_depth =
++            render_target.and_then(|rt| if rt.has_depth { Some(FBOId(id)) } else { None });
++        Texture {
++            id,
++            loom_tex_id,
++            render_target_id: rt_id,
++            target: get_gl_target(target),
++            size: DeviceIntSize::new(width, height),
++            format,
++            filter,
++            flags: TextureFlags::empty(),
++            fbo,
++            fbo_with_depth,
++            last_frame_used: self.frame_id,
++        }
++    }
++
++    pub fn delete_texture(&mut self, texture: Texture) {
++        self.gl_id_to_loom_tex.remove(&texture.id);
++        if let Some(fbo) = texture.fbo {
++            self.fbo_to_loom_tex.remove(&fbo.0);
++        }
++        self.loom.delete_texture(texture.loom_tex_id);
++        self.textures_deleted += 1;
++    }
++
++    pub fn delete_external_texture(&mut self, _external: ExternalTexture) {}
++
++    pub fn bind_texture<S>(&mut self, slot: S, texture: &Texture, swizzle: Swizzle)
++    where
++        S: Into<TextureSlot>,
++    {
++        self.loom.flush_texture_if_active_fbo(texture.loom_tex_id);
++        let idx = slot.into().0;
++        if idx < self.bound_textures.len() {
++            self.bound_textures[idx] = texture.loom_tex_id;
++            self.bound_swizzles[idx] = match swizzle {
++                Swizzle::Rgba => 0,
++                Swizzle::Bgra => 1,
++            };
++        }
++    }
++
++    pub fn bind_external_texture<S>(&mut self, slot: S, external: &ExternalTexture)
++    where
++        S: Into<TextureSlot>,
++    {
++        let loom_id = self
++            .gl_id_to_loom_tex
++            .get(&external.id)
++            .copied()
++            .unwrap_or(LoomTextureId(external.id));
++        self.loom.flush_texture_if_active_fbo(loom_id);
++        let idx = slot.into().0;
++        if idx < self.bound_textures.len() {
++            self.bound_textures[idx] = loom_id;
++            self.bound_swizzles[idx] = 0;
++        }
++    }
++
++    pub fn create_fbo(&mut self) -> FBOId {
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        FBOId(id)
++    }
++
++    pub fn delete_fbo(&mut self, _fbo: FBOId) {}
++
++    pub fn bind_draw_target(&mut self, target: DrawTarget) {
++        self.bound_draw_target = target;
++        let rt_id = match target {
++            DrawTarget::Default { total_size, .. } => {
++                self.loom
++                    .resize(total_size.width.max(1) as u32, total_size.height.max(1) as u32);
++                RenderTargetId(0)
++            }
++            DrawTarget::Texture { fbo_id, .. } => RenderTargetId(fbo_id.0),
++            DrawTarget::External { fbo, .. } => RenderTargetId(fbo.0),
++            DrawTarget::NativeSurface {
++                external_fbo_id,
++                dimensions,
++                ..
++            } => {
++                self.loom
++                    .resize(dimensions.width.max(1) as u32, dimensions.height.max(1) as u32);
++                RenderTargetId(external_fbo_id)
++            }
++        };
++        self.loom.begin_render_pass(rt_id, None);
++    }
++
++    pub fn bind_read_target(&mut self, target: ReadTarget) {
++        self.bound_read_target = target;
++    }
++
++    pub fn bind_read_target_impl(&mut self, fbo_id: FBOId, _offset: DeviceIntPoint) {
++        self.bound_read_target = ReadTarget::Texture { fbo_id };
++    }
++
++    pub fn reset_read_target(&mut self) {
++        self.bound_read_target = ReadTarget::Default;
++    }
++
++    pub fn attach_read_texture(&mut self, texture: &Texture) {
++        self.bound_read_target = ReadTarget::from_texture(texture);
++    }
++
++    pub fn attach_read_texture_external(
++        &mut self,
++        _tex_id: gl::GLuint,
++        _target: ImageBufferKind,
++    ) {
++    }
++
++    pub fn invalidate_render_target(&mut self, _texture: &Texture) {}
++
++    pub fn invalidate_depth_target(&mut self) {}
++
++    pub fn reuse_render_target<T: Texel>(
++        &mut self,
++        texture: &mut Texture,
++        rt_info: RenderTargetInfo,
++    ) {
++        texture.fbo = Some(FBOId(texture.id));
++        self.fbo_to_loom_tex.insert(texture.id, texture.loom_tex_id);
++        self.loom.register_fbo_target(
++            texture.id,
++            texture.loom_tex_id,
++            texture.size.width.max(1) as u32,
++            texture.size.height.max(1) as u32,
++        );
++        if rt_info.has_depth {
++            texture.fbo_with_depth = Some(FBOId(texture.id));
++        }
++    }
++
++    pub fn clear_target(
++        &mut self,
++        color: Option<[f32; 4]>,
++        _depth: Option<f32>,
++        rect: Option<FramebufferIntRect>,
++    ) {
++        if let Some([r, g, b, a]) = color {
++            let packed = bgra8(
++                (r.clamp(0.0, 1.0) * 255.0) as u8,
++                (g.clamp(0.0, 1.0) * 255.0) as u8,
++                (b.clamp(0.0, 1.0) * 255.0) as u8,
++                (a.clamp(0.0, 1.0) * 255.0) as u8,
++            );
++            let clip_rect = rect.or(self.active_scissor);
++            if let Some(sc) = clip_rect {
++                let w = sc.width().max(0) as u32;
++                let h = sc.height().max(0) as u32;
++                if w > 0 && h > 0 {
++                    self.loom.push_active_command(DisplayCommand::ClipPush {
++                        x: sc.min.x,
++                        y: sc.min.y,
++                        w,
++                        h,
++                    });
++                    self.loom
++                        .submit_command(LoomShaderKind::BrushSolid, DisplayCommand::Clear { bgra: packed });
++                    self.loom.push_active_command(DisplayCommand::ClipPop);
++                }
++            } else {
++                self.loom
++                    .submit_command(LoomShaderKind::BrushSolid, DisplayCommand::Clear { bgra: packed });
++            }
++        }
++    }
++
++    pub fn blit_render_target(
++        &mut self,
++        src_target: ReadTarget,
++        src_rect: FramebufferIntRect,
++        dest_target: DrawTarget,
++        dest_rect: FramebufferIntRect,
++        _filter: TextureFilter,
++    ) {
++        let w = dest_rect.width().max(0) as u32;
++        let h = dest_rect.height().max(0) as u32;
++        if w == 0 || h == 0 {
++            return;
++        }
++        self.loom.flush_offscreen_pass();
++        let src_fbo = match src_target {
++            ReadTarget::Default => 0,
++            ReadTarget::Texture { fbo_id } => fbo_id.0,
++            ReadTarget::External { fbo } => fbo.0,
++            ReadTarget::NativeSurface { fbo_id, .. } => fbo_id.0,
++        };
++        let extracted = if src_fbo == 0 {
++            let sw = self.loom.swapchain_width().max(1);
++            let sh = self.loom.swapchain_height().max(1);
++            let sx0 = src_rect.min.x.min(src_rect.max.x).clamp(0, sw as i32) as u32;
++            let sx1 = src_rect.min.x.max(src_rect.max.x).clamp(0, sw as i32) as u32;
++            let sy0 = src_rect.min.y.min(src_rect.max.y).clamp(0, sh as i32) as u32;
++            let sy1 = src_rect.min.y.max(src_rect.max.y).clamp(0, sh as i32) as u32;
++            let rw = sx1.saturating_sub(sx0);
++            let rh = sy1.saturating_sub(sy0);
++            if rw > 0 && rh > 0 {
++                let src = self.loom.swapchain_pixels();
++                let mut out = Vec::with_capacity((rw as usize) * (rh as usize));
++                for row in sy0..sy1 {
++                    let base = (row as usize) * (sw as usize) + (sx0 as usize);
++                    if base + (rw as usize) <= src.len() {
++                        out.extend_from_slice(&src[base..base + (rw as usize)]);
++                    }
++                }
++                if out.len() == (rw as usize) * (rh as usize) {
++                    Some((0u32, rw, rh, out))
++                } else {
++                    None
++                }
++            } else {
++                None
++            }
++        } else {
++            let src_tex_id = self
++                .fbo_to_loom_tex
++                .get(&src_fbo)
++                .map_or(src_fbo, |t| t.0);
++            self.loom
++                .texture(LoomTextureId(src_tex_id))
++                .and_then(|t| {
++                    t.extract_sub_rect_bgra8(
++                        src_rect.min.x,
++                        src_rect.min.y,
++                        src_rect.max.x,
++                        src_rect.max.y,
++                    )
++                    .map(|(rw, rh, px)| (src_tex_id, rw, rh, px))
++                })
++        };
++
++        self.bind_draw_target(dest_target);
++        if let Some((src_tex_id, rw, rh, pixels)) = extracted {
++            self.loom.submit_decoded_draw(
++                LoomShaderKind::CsScale,
++                src_tex_id,
++                dest_rect.min.x,
++                dest_rect.min.y,
++                w,
++                h,
++                0,
++                0,
++                DisplayCommand::TexturedRect {
++                    dst_x: dest_rect.min.x,
++                    dst_y: dest_rect.min.y,
++                    dst_w: w,
++                    dst_h: h,
++                    src_w: rw,
++                    src_h: rh,
++                    flip_x: false,
++                    flip_y: false,
++                    tint_bgra: 0xFFFF_FFFF,
++                    premultiplied: true,
++                    blend: false,
++                    pixels,
++                },
++            );
++        }
++    }
++
++    pub fn blit_render_target_invert_y(
++        &mut self,
++        src_target: ReadTarget,
++        src_rect: FramebufferIntRect,
++        dest_target: DrawTarget,
++        dest_rect: FramebufferIntRect,
++    ) {
++        self.blit_render_target(src_target, src_rect, dest_target, dest_rect, TextureFilter::Linear);
++    }
++
++    pub fn copy_entire_texture(&mut self, dst: &mut Texture, src: &Texture) {
++        self.loom.flush_texture_if_active_fbo(src.loom_tex_id);
++        self.loom.flush_texture_if_active_fbo(dst.loom_tex_id);
++        if let (Some(src_tex), Some(dst_tex)) = (
++            self.loom.texture(src.loom_tex_id).cloned(),
++            self.loom.texture_mut(dst.loom_tex_id),
++        ) {
++            let n = dst_tex.pixels.len().min(src_tex.pixels.len());
++            dst_tex.pixels[..n].copy_from_slice(&src_tex.pixels[..n]);
++        }
++    }
++
++    pub fn copy_texture_sub_region(
++        &mut self,
++        src_texture: &Texture,
++        src_x: usize,
++        src_y: usize,
++        dest_texture: &Texture,
++        dest_x: usize,
++        dest_y: usize,
++        width: usize,
++        height: usize,
++    ) {
++        self.loom.flush_texture_if_active_fbo(src_texture.loom_tex_id);
++        self.loom.flush_texture_if_active_fbo(dest_texture.loom_tex_id);
++        if let Some(src_tex) = self.loom.texture(src_texture.loom_tex_id).cloned() {
++            if let Some(dst_tex) = self.loom.texture_mut(dest_texture.loom_tex_id) {
++                if src_tex.format != LoomTextureFormat::Rgba32F {
++                    if let Some((sw, sh, px)) = src_tex.extract_sub_rect_bgra8(
++                        src_x as i32,
++                        src_y as i32,
++                        (src_x + width) as i32,
++                        (src_y + height) as i32,
++                    ) {
++                        dst_tex.upload_sub_rect(dest_x as u32, dest_y as u32, sw, sh, sw, &px);
++                    }
++                } else {
++                    let pt = 4usize;
++                    let sw = src_tex.width as usize * pt;
++                    let dw = dst_tex.width as usize * pt;
++                    for row in 0..height {
++                        let s0 = (src_y + row) * sw + src_x * pt;
++                        let d0 = (dest_y + row) * dw + dest_x * pt;
++                        let len = width * pt;
++                        if s0 + len <= src_tex.pixels.len() && d0 + len <= dst_tex.pixels.len() {
++                            dst_tex.pixels[d0..d0 + len]
++                                .copy_from_slice(&src_tex.pixels[s0..s0 + len]);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    pub fn upload_texture<'a>(&mut self, pbo_pool: &'a mut UploadPBOPool) -> TextureUploader<'a> {
++        TextureUploader {
++            buffers: Vec::new(),
++            pbo_pool,
++        }
++    }
++
++    pub fn upload_texture_immediate<T: Texel>(&mut self, texture: &Texture, pixels: &[T]) {
++        let bytes = unsafe {
++            slice::from_raw_parts(pixels.as_ptr() as *const u8, mem::size_of_val(pixels))
++        };
++        if let Some(tex) = self.loom.texture_mut(texture.loom_tex_id) {
++            if texture.format == ImageFormat::R8 {
++                tex.upload_r8_sub_rect(0, 0, tex.width, tex.height, tex.width, bytes);
++            } else if texture.format == ImageFormat::RGBA8 && bytes.len() >= 4 {
++                let src_u32 = unsafe {
++                    slice::from_raw_parts(pixels.as_ptr() as *const u32, bytes.len() / 4)
++                };
++                tex.upload_rgba8_as_bgra8_sub_rect(
++                    0,
++                    0,
++                    tex.width,
++                    tex.height.min((src_u32.len() as u32 / tex.width.max(1)).max(1)),
++                    tex.width,
++                    src_u32,
++                );
++            } else {
++                let dst_bytes = unsafe {
++                    slice::from_raw_parts_mut(
++                        tex.pixels.as_mut_ptr() as *mut u8,
++                        tex.pixels.len() * 4,
++                    )
++                };
++                let n = dst_bytes.len().min(bytes.len());
++                dst_bytes[..n].copy_from_slice(&bytes[..n]);
++            }
++        }
++    }
++
++    pub fn required_upload_size_and_stride(
++        &self,
++        size: DeviceIntSize,
++        format: ImageFormat,
++    ) -> (usize, usize) {
++        let stride = (size.width as usize) * (format.bytes_per_pixel() as usize);
++        (stride * (size.height as usize), stride)
++    }
++
++    pub fn read_pixels(&mut self, img_desc: &ImageDescriptor) -> Vec<u8> {
++        let len = (img_desc.size.width as usize)
++            * (img_desc.size.height as usize)
++            * (img_desc.format.bytes_per_pixel() as usize);
++        let mut out = vec![0u8; len];
++        let rect = FramebufferIntRect::from_size(FramebufferIntSize::new(
++            img_desc.size.width,
++            img_desc.size.height,
++        ));
++        self.read_pixels_into(rect, img_desc.format, &mut out);
++        out
++    }
++
++    pub fn read_pixels_into(
++        &mut self,
++        rect: FramebufferIntRect,
++        format: ImageFormat,
++        output: &mut [u8],
++    ) {
++        self.loom.flush_offscreen_pass();
++        let bpp = format.bytes_per_pixel() as usize;
++        let (src, sw): (&[u32], usize) = match self.bound_draw_target {
++            DrawTarget::Texture { fbo_id, .. } => {
++                if let Some(tex) = self
++                    .fbo_to_loom_tex
++                    .get(&fbo_id.0)
++                    .and_then(|id| self.loom.texture(*id))
++                {
++                    (&tex.pixels, tex.width.max(1) as usize)
++                } else {
++                    (
++                        self.loom.swapchain_pixels(),
++                        self.loom.swapchain_width().max(1) as usize,
++                    )
++                }
++            }
++            _ => (
++                self.loom.swapchain_pixels(),
++                self.loom.swapchain_width().max(1) as usize,
++            ),
++        };
++        for y in 0..rect.height().max(0) as usize {
++            let sy = (rect.min.y.max(0) as usize) + y;
++            for x in 0..rect.width().max(0) as usize {
++                let sx = (rect.min.x.max(0) as usize) + x;
++                let mut px = src.get(sy * sw + sx).copied().unwrap_or(0);
++                if format == ImageFormat::RGBA8 {
++                    px = (px & 0xFF00_FF00) | ((px & 0xFF) << 16) | ((px >> 16) & 0xFF);
++                }
++                let out_off = (y * rect.width() as usize + x) * bpp;
++                if out_off + 4 <= output.len() && bpp == 4 {
++                    output[out_off..out_off + 4].copy_from_slice(&px.to_le_bytes());
++                }
++            }
++        }
++    }
++
++    pub fn create_pbo(&mut self) -> PBO {
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        PBO {
++            id,
++            reserved_size: 0,
++            staging: Vec::new(),
++        }
++    }
++
++    pub fn create_pbo_with_size(&mut self, size: usize) -> PBO {
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        PBO {
++            id,
++            reserved_size: size,
++            staging: vec![0u8; size],
++        }
++    }
++
++    pub fn read_pixels_into_pbo(
++        &mut self,
++        _read_target: ReadTarget,
++        _rect: DeviceIntRect,
++        _format: ImageFormat,
++        _pbo: &PBO,
++    ) {
++    }
++
++    pub fn map_pbo_for_readback<'a>(&'a mut self, pbo: &'a PBO) -> Option<BoundPBO<'a>> {
++        let len = pbo.staging.len();
++        let data = unsafe { slice::from_raw_parts(pbo.staging.as_ptr(), len) };
++        Some(BoundPBO { device: self, data })
++    }
++
++    pub fn delete_pbo(&mut self, mut pbo: PBO) {
++        pbo.staging.clear();
++    }
++
++    pub fn create_custom_vao(&mut self, descriptors: &[Stream]) -> CustomVAO {
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        let vbos = descriptors.iter().map(|s| s.vbo.0).collect();
++        self.custom_vao_vbos.insert(id, vbos);
++        CustomVAO { id }
++    }
++
++    pub fn bind_custom_vao(&mut self, vao: &CustomVAO) {
++        self.bound_custom_vao_id = Some(vao.id);
++    }
++
++    pub fn delete_custom_vao(&mut self, vao: CustomVAO) {
++        if self.bound_custom_vao_id == Some(vao.id) {
++            self.bound_custom_vao_id = None;
++        }
++        self.custom_vao_vbos.remove(&vao.id);
++    }
++
++    pub fn create_vbo<T>(&mut self) -> VBO<T> {
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        self.vbo_bytes.insert(id, Vec::new());
++        VBO {
++            id,
++            allocated_count: Cell::new(0),
++            data: RefCell::new(Vec::new()),
++            marker: PhantomData,
++        }
++    }
++
++    pub fn delete_vbo<T>(&mut self, vbo: VBO<T>) {
++        vbo.data.borrow_mut().clear();
++        self.vbo_bytes.remove(&vbo.id);
++    }
++
++    pub fn allocate_vbo<V>(&mut self, vbo: &VBO<V>, count: usize, _usage_hint: VertexUsageHint) {
++        vbo.allocated_count.set(count);
++        let byte_len = count * mem::size_of::<V>();
++        vbo.data.borrow_mut().resize(byte_len, 0);
++        if let Some(buf) = self.vbo_bytes.get_mut(&vbo.id) {
++            buf.resize(byte_len, 0);
++        }
++    }
++
++    pub fn fill_vbo<V>(&mut self, vbo: &VBO<V>, vertices: &[V], offset: usize) {
++        let elem_sz = mem::size_of::<V>();
++        let byte_off = offset.saturating_mul(elem_sz);
++        let bytes = unsafe {
++            slice::from_raw_parts(vertices.as_ptr() as *const u8, mem::size_of_val(vertices))
++        };
++        let total = byte_off.saturating_add(bytes.len());
++        vbo.allocated_count.set(vbo.allocated_count.get().max(offset + vertices.len()));
++        {
++            let mut data = vbo.data.borrow_mut();
++            if data.len() < total {
++                data.resize(total, 0);
++            }
++            data[byte_off..total].copy_from_slice(bytes);
++        }
++        let buf = self.vbo_bytes.entry(vbo.id).or_default();
++        if buf.len() < total {
++            buf.resize(total, 0);
++        }
++        buf[byte_off..total].copy_from_slice(bytes);
++    }
++
++    pub fn create_vao(&mut self, _descriptor: &VertexDescriptor, _instance_divisor: u32) -> VAO {
++        let id = self.next_handle_id;
++        self.next_handle_id += 1;
++        VAO {
++            id,
++            vertex_bytes: RefCell::new(Vec::new()),
++            instance_bytes: RefCell::new(Vec::new()),
++            index_bytes: RefCell::new(Vec::new()),
++            vertex_count: Cell::new(0),
++            instance_count: Cell::new(0),
++            index_count: Cell::new(0),
++            owns_vertices_and_indices: true,
++        }
++    }
++
++    pub fn create_vao_with_new_instances(
++        &mut self,
++        descriptor: &VertexDescriptor,
++        _base_vao: &VAO,
++    ) -> VAO {
++        self.create_vao(descriptor, 1)
++    }
++
++    pub fn bind_vao(&mut self, vao: &VAO) {
++        self.bound_vao_id = Some(vao.id);
++        self.bound_vao_vertices = vao.vertex_bytes.borrow().clone();
++        self.bound_vao_instances = vao.instance_bytes.borrow().clone();
++        self.bound_vao_indices = vao.index_bytes.borrow().clone();
++        self.bound_vao_vertex_count = vao.vertex_count.get();
++        self.bound_vao_instance_count = vao.instance_count.get();
++        self.bound_vao_index_count = vao.index_count.get();
++    }
++
++    pub fn delete_vao(&mut self, vao: VAO) {
++        if self.bound_vao_id == Some(vao.id) {
++            self.bound_vao_id = None;
++            self.bound_vao_vertices.clear();
++            self.bound_vao_instances.clear();
++            self.bound_vao_indices.clear();
++            self.bound_vao_vertex_count = 0;
++            self.bound_vao_instance_count = 0;
++            self.bound_vao_index_count = 0;
++        }
++    }
++
++    pub fn update_vao_main_vertices<V>(
++        &mut self,
++        vao: &VAO,
++        vertices: &[V],
++        _usage_hint: VertexUsageHint,
++    ) {
++        let bytes = unsafe {
++            slice::from_raw_parts(vertices.as_ptr() as *const u8, mem::size_of_val(vertices))
++        };
++        vao.vertex_count.set(vertices.len() as u32);
++        let mut vb = vao.vertex_bytes.borrow_mut();
++        vb.clear();
++        vb.extend_from_slice(bytes);
++        if self.bound_vao_id == Some(vao.id) {
++            self.bound_vao_vertex_count = vertices.len() as u32;
++            self.bound_vao_vertices.clear();
++            self.bound_vao_vertices.extend_from_slice(bytes);
++        }
++    }
++
++    pub fn update_vao_instances<V: Clone>(
++        &mut self,
++        vao: &VAO,
++        instances: &[V],
++        _usage_hint: VertexUsageHint,
++        _repeat: Option<NonZeroUsize>,
++    ) {
++        let bytes = unsafe {
++            slice::from_raw_parts(instances.as_ptr() as *const u8, mem::size_of_val(instances))
++        };
++        vao.instance_count.set(instances.len() as u32);
++        let mut ib = vao.instance_bytes.borrow_mut();
++        ib.clear();
++        ib.extend_from_slice(bytes);
++        if self.bound_vao_id == Some(vao.id) {
++            self.bound_vao_instance_count = instances.len() as u32;
++            self.bound_vao_instances.clear();
++            self.bound_vao_instances.extend_from_slice(bytes);
++        }
++    }
++
++    pub fn update_vao_indices<I>(
++        &mut self,
++        vao: &VAO,
++        indices: &[I],
++        _usage_hint: VertexUsageHint,
++    ) {
++        let bytes = unsafe {
++            slice::from_raw_parts(indices.as_ptr() as *const u8, mem::size_of_val(indices))
++        };
++        vao.index_count.set(indices.len() as u32);
++        let mut idx = vao.index_bytes.borrow_mut();
++        idx.clear();
++        idx.extend_from_slice(bytes);
++        if self.bound_vao_id == Some(vao.id) {
++            self.bound_vao_index_count = indices.len() as u32;
++            self.bound_vao_indices.clear();
++            self.bound_vao_indices.extend_from_slice(bytes);
++        }
++    }
++
++    pub fn draw_triangles_u16(&mut self, _first_vertex: i32, index_count: i32) {
++        self.record_draw(index_count, 1);
++    }
++
++    pub fn draw_triangles_u32(&mut self, _first_vertex: i32, index_count: i32) {
++        self.record_draw(index_count, 1);
++    }
++
++    pub fn draw_indexed_triangles(&mut self, index_count: i32) {
++        self.record_draw(index_count, 1);
++    }
++
++    pub fn draw_indexed_triangles_instanced_u16(&mut self, index_count: i32, instance_count: i32) {
++        self.record_draw(index_count, instance_count);
++    }
++
++    pub fn draw_nonindexed_points(&mut self, first_vertex: i32, vertex_count: i32) {
++        if self.bound_shader_name == "gpu_cache_update" {
++            if let Some(vao_id) = self.bound_custom_vao_id {
++                if let Some(vbos) = self.custom_vao_vbos.get(&vao_id) {
++                    if vbos.len() >= 2 {
++                        let target_tex_id = match self.bound_draw_target {
++                            DrawTarget::Texture { fbo_id, .. } => {
++                                self.fbo_to_loom_tex.get(&fbo_id.0).copied()
++                            }
++                            _ => None,
++                        };
++                        if let (Some(pos_b), Some(val_b), Some(tex_id)) = (
++                            self.vbo_bytes.get(&vbos[0]).cloned(),
++                            self.vbo_bytes.get(&vbos[1]).cloned(),
++                            target_tex_id,
++                        ) {
++                            if let Some(tex) = self.loom.texture_mut(tex_id) {
++                                let w = tex.width as usize;
++                                let h = tex.height as usize;
++                                let start = first_vertex.max(0) as usize;
++                                let end = (start + vertex_count.max(0) as usize)
++                                    .min(pos_b.len() / 4)
++                                    .min(val_b.len() / 16);
++                                for idx in start..end {
++                                    let p_off = idx * 4;
++                                    let px_n = u16::from_le_bytes([pos_b[p_off], pos_b[p_off + 1]]);
++                                    let py_n = u16::from_le_bytes([pos_b[p_off + 2], pos_b[p_off + 3]]);
++                                    if px_n == u16::MAX && py_n == u16::MAX {
++                                        continue;
++                                    }
++                                    let tx = ((px_n as usize) * w) >> 16;
++                                    let ty = ((py_n as usize) * h) >> 16;
++                                    if tx < w && ty < h {
++                                        let v_off = idx * 16;
++                                        let dst = (ty * w + tx) * 4;
++                                        if dst + 4 <= tex.pixels.len() {
++                                            for c in 0..4 {
++                                                let o = v_off + c * 4;
++                                                tex.pixels[dst + c] = u32::from_le_bytes([
++                                                    val_b[o],
++                                                    val_b[o + 1],
++                                                    val_b[o + 2],
++                                                    val_b[o + 3],
++                                                ]);
++                                            }
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            return;
++        }
++        self.record_draw(vertex_count, 1);
++    }
++
++    pub fn draw_nonindexed_lines(&mut self, _first_vertex: i32, vertex_count: i32) {
++        self.record_draw(vertex_count, 1);
++    }
++
++    fn record_draw(&mut self, count: i32, instance_count: i32) {
++        if count <= 0 || instance_count <= 0 {
++            return;
++        }
++        let shader = self.bound_shader.unwrap_or(LoomShaderKind::PsQuad);
++        let dims = self.bound_draw_target.dimensions();
++        let rect = self.active_scissor.unwrap_or_else(|| {
++            FramebufferIntRect::from_size(FramebufferIntSize::new(dims.width, dims.height))
++        });
++        let w = rect.width().max(0) as u32;
++        let h = rect.height().max(0) as u32;
++        if w == 0 || h == 0 {
++            return;
++        }
++
++        // Flush any bound texture sources that might have just been rendered to as an offscreen FBO.
++        let color0_id = self.bound_textures[0];
++        if color0_id.0 != 0 {
++            self.loom.flush_texture_if_active_fbo(color0_id);
++        }
++
++        if let Some(cmds) = self.decode_wr_draw_commands(shader, instance_count as usize) {
++            let param0 = ((self.bound_vao_vertex_count.max(count as u32)) << 16)
++                | ((instance_count as u32).min(0xFFFF));
++            let param1 = (self.current_blend_mode & 0xFF)
++                | ((self.bound_swizzles[0] as u32) << 8)
++                | ((self.bound_vao_index_count.max(count as u32)) << 16);
++            self.loom.record_gpu_packet(
++                shader,
++                color0_id.0,
++                rect.min.x,
++                rect.min.y,
++                w,
++                h,
++                param0,
++                param1,
++            );
++            let pushed_scissor = if let Some(sc) = self.active_scissor {
++                let sw = sc.width().max(0) as u32;
++                let sh = sc.height().max(0) as u32;
++                if sw > 0 && sh > 0 {
++                    self.loom.push_active_command(DisplayCommand::ClipPush {
++                        x: sc.min.x,
++                        y: sc.min.y,
++                        w: sw,
++                        h: sh,
++                    });
++                    true
++                } else {
++                    false
++                }
++            } else {
++                false
++            };
++            for cmd in cmds {
++                self.loom.push_active_command(cmd);
++            }
++            if pushed_scissor {
++                self.loom.push_active_command(DisplayCommand::ClipPop);
++            }
++            return;
++        }
++
++        const MAX_CAPTURED_VAO_BYTES: usize = 65536;
++        let v_len = self.bound_vao_vertices.len().min(MAX_CAPTURED_VAO_BYTES);
++        let i_len = self.bound_vao_instances.len().min(MAX_CAPTURED_VAO_BYTES);
++        let idx_len = self.bound_vao_indices.len().min(MAX_CAPTURED_VAO_BYTES);
++
++        let batch = LoomDrawBatch {
++            shader,
++            x: rect.min.x,
++            y: rect.min.y,
++            w,
++            h,
++            vertex_count: self.bound_vao_vertex_count.max(count as u32),
++            instance_count: instance_count.max(1) as u32,
++            index_count: self.bound_vao_index_count.max(count as u32),
++            vertex_bytes: self.bound_vao_vertices[..v_len].to_vec(),
++            instance_bytes: self.bound_vao_instances[..i_len].to_vec(),
++            index_bytes: self.bound_vao_indices[..idx_len].to_vec(),
++            bound_textures: [
++                self.bound_textures[0].0,
++                self.bound_textures[1].0,
++                self.bound_textures[2].0,
++                self.bound_textures[3].0,
++            ],
++            texture_swizzles: [
++                self.bound_swizzles[0],
++                self.bound_swizzles[1],
++                self.bound_swizzles[2],
++                self.bound_swizzles[3],
++            ],
++            transform: self.current_transform.borrow().to_array(),
++            blend_mode: self.current_blend_mode,
++            resolved_tex_w: 0,
++            resolved_tex_h: 0,
++            resolved_tex_pixels: Vec::new(),
++        };
++        self.loom.submit_draw_batch(batch);
++    }
++
++    fn decode_wr_draw_commands(
++        &self,
++        shader: LoomShaderKind,
++        instance_count: usize,
++    ) -> Option<Vec<DisplayCommand>> {
++        let inst_bytes = &self.bound_vao_instances;
++        if inst_bytes.is_empty() {
++            return None;
++        }
++        let wr_name = self.bound_shader_name;
++
++        #[inline]
++        fn read_f32(b: &[u8], off: usize) -> f32 {
++            f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
++        }
++        #[inline]
++        fn read_i32(b: &[u8], off: usize) -> i32 {
++            i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
++        }
++        #[inline]
++        fn to_u8(v: f32) -> u8 {
++            (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
++        }
++        #[inline]
++        fn pack_premul_bgra(c: [f32; 4]) -> u32 {
++            bgra8(to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3]))
++        }
++        #[inline]
++        fn premul_to_straight_bgra(c: [f32; 4]) -> u32 {
++            let a = c[3].clamp(0.0, 1.0);
++            if a <= 1e-4 {
++                return 0;
++            }
++            if a >= 0.999 {
++                return bgra8(to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), 255);
++            }
++            let inv = 1.0 / a;
++            bgra8(
++                to_u8(c[0] * inv),
++                to_u8(c[1] * inv),
++                to_u8(c[2] * inv),
++                to_u8(a),
++            )
++        }
++        #[inline]
++        fn fetch_uv(index: i32, vecs_per_item: u32) -> Option<(u32, u32)> {
++            if index < 0 {
++                return None;
++            }
++            let idx = index as u32;
++            let per_row = 1024u32 / vecs_per_item.max(1);
++            Some((vecs_per_item * (idx % per_row), idx / per_row))
++        }
++        #[inline]
++        fn rect_from_min_max(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(i32, i32, u32, u32)> {
++            let ix0 = x0.round() as i32;
++            let iy0 = y0.round() as i32;
++            let ix1 = x1.round() as i32;
++            let iy1 = y1.round() as i32;
++            let w = ix1.saturating_sub(ix0);
++            let h = iy1.saturating_sub(iy0);
++            if w > 0 && h > 0 {
++                Some((ix0, iy0, w as u32, h as u32))
++            } else {
++                None
++            }
++        }
++        #[inline]
++        fn transform_local_rect_unclamped(
++            m: &[f32; 16],
++            local: [f32; 4],
++            task_rect: [f32; 4],
++            scale: f32,
++            origin: [f32; 2],
++        ) -> [f32; 4] {
++            let corners = [
++                (local[0], local[1]),
++                (local[2], local[1]),
++                (local[0], local[3]),
++                (local[2], local[3]),
++            ];
++            let mut min_x = f32::INFINITY;
++            let mut min_y = f32::INFINITY;
++            let mut max_x = f32::NEG_INFINITY;
++            let mut max_y = f32::NEG_INFINITY;
++            for (lx, ly) in corners {
++                let wx = m[0] * lx + m[4] * ly + m[12];
++                let wy = m[1] * lx + m[5] * ly + m[13];
++                let ww = m[3] * lx + m[7] * ly + m[15];
++                let (px, py) = if ww.abs() > 1e-6 {
++                    (wx / ww, wy / ww)
++                } else {
++                    (wx, wy)
++                };
++                let dx = px * scale + task_rect[0] - origin[0];
++                let dy = py * scale + task_rect[1] - origin[1];
++                min_x = min_x.min(dx);
++                min_y = min_y.min(dy);
++                max_x = max_x.max(dx);
++                max_y = max_y.max(dy);
++            }
++            [min_x, min_y, max_x, max_y]
++        }
++        #[inline]
++        fn clamp_rect_to(r: [f32; 4], bounds: [f32; 4]) -> [f32; 4] {
++            [
++                r[0].max(bounds[0]),
++                r[1].max(bounds[1]),
++                r[2].min(bounds[2]),
++                r[3].min(bounds[3]),
++            ]
++        }
++        #[inline]
++        fn crop_uv_to_rect(uv: [f32; 4], full_rect: [f32; 4], clipped_rect: [f32; 4]) -> [f32; 4] {
++            let fw = full_rect[2] - full_rect[0];
++            let fh = full_rect[3] - full_rect[1];
++            let (tx0, tx1) = if fw.abs() > 1e-4 {
++                (
++                    ((clipped_rect[0] - full_rect[0]) / fw).clamp(0.0, 1.0),
++                    ((clipped_rect[2] - full_rect[0]) / fw).clamp(0.0, 1.0),
++                )
++            } else {
++                (0.0, 1.0)
++            };
++            let (ty0, ty1) = if fh.abs() > 1e-4 {
++                (
++                    ((clipped_rect[1] - full_rect[1]) / fh).clamp(0.0, 1.0),
++                    ((clipped_rect[3] - full_rect[1]) / fh).clamp(0.0, 1.0),
++                )
++            } else {
++                (0.0, 1.0)
++            };
++            let uw = uv[2] - uv[0];
++            let uh = uv[3] - uv[1];
++            [
++                uv[0] + uw * tx0,
++                uv[1] + uh * ty0,
++                uv[0] + uw * tx1,
++                uv[1] + uh * ty1,
++            ]
++        }
++        #[inline]
++        fn eval_image_quad_uv(
++            tl: [f32; 4],
++            tr: [f32; 4],
++            bl: [f32; 4],
++            br: [f32; 4],
++            fx: f32,
++            fy: f32,
++        ) -> Option<[f32; 2]> {
++            let mut z = [0.0f32; 4];
++            for c in 0..4 {
++                let x = tl[c] + (tr[c] - tl[c]) * fx;
++                let y = bl[c] + (br[c] - bl[c]) * fx;
++                z[c] = x + (y - x) * fy;
++            }
++            if z[3].abs() > 1e-6 {
++                Some([z[0] / z[3], z[1] / z[3]])
++            } else {
++                None
++            }
++        }
++        #[inline]
++        fn crop_uv_to_rect_quad(
++            uv: [f32; 4],
++            full_rect: [f32; 4],
++            clipped_rect: [f32; 4],
++            quad: Option<([f32; 4], [f32; 4], [f32; 4], [f32; 4])>,
++        ) -> [f32; 4] {
++            let Some((tl, tr, bl, br)) = quad else {
++                return crop_uv_to_rect(uv, full_rect, clipped_rect);
++            };
++            let fw = full_rect[2] - full_rect[0];
++            let fh = full_rect[3] - full_rect[1];
++            let (tx0, tx1) = if fw.abs() > 1e-4 {
++                (
++                    (clipped_rect[0] - full_rect[0]) / fw,
++                    (clipped_rect[2] - full_rect[0]) / fw,
++                )
++            } else {
++                (0.0, 1.0)
++            };
++            let (ty0, ty1) = if fh.abs() > 1e-4 {
++                (
++                    (clipped_rect[1] - full_rect[1]) / fh,
++                    (clipped_rect[3] - full_rect[1]) / fh,
++                )
++            } else {
++                (0.0, 1.0)
++            };
++            let (Some(q0), Some(q1)) = (
++                eval_image_quad_uv(tl, tr, bl, br, tx0, ty0),
++                eval_image_quad_uv(tl, tr, bl, br, tx1, ty1),
++            ) else {
++                return crop_uv_to_rect(uv, full_rect, clipped_rect);
++            };
++            let uw = uv[2] - uv[0];
++            let uh = uv[3] - uv[1];
++            [
++                uv[0] + uw * q0[0],
++                uv[1] + uh * q0[1],
++                uv[0] + uw * q1[0],
++                uv[1] + uh * q1[1],
++            ]
++        }
++        #[inline]
++        fn transform_local_rect(
++            m: &[f32; 16],
++            local: [f32; 4],
++            task_rect: [f32; 4],
++            scale: f32,
++            origin: [f32; 2],
++        ) -> [f32; 4] {
++            clamp_rect_to(
++                transform_local_rect_unclamped(m, local, task_rect, scale, origin),
++                task_rect,
++            )
++        }
++
++        // 1. Picture cache & surface compositor (`CompositeInstance`: 120 bytes)
++        if wr_name.starts_with("composite")
++            || matches!(shader, LoomShaderKind::Composite | LoomShaderKind::CompositeTile)
++        {
++            const STRIDE: usize = 120;
++            let count = instance_count.min(inst_bytes.len() / STRIDE);
++            if count == 0 {
++                return None;
++            }
++            let color_tex = if self.bound_textures[0].0 != 0 {
++                self.loom
++                    .texture(self.bound_textures[0])
++                    .filter(|t| t.width > 1 || t.height > 1)
++            } else {
++                None
++            };
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * STRIDE;
++                let rx0 = read_f32(inst_bytes, o);
++                let ry0 = read_f32(inst_bytes, o + 4);
++                let rx1 = read_f32(inst_bytes, o + 8);
++                let ry1 = read_f32(inst_bytes, o + 12);
++                let cx0 = read_f32(inst_bytes, o + 16);
++                let cy0 = read_f32(inst_bytes, o + 20);
++                let cx1 = read_f32(inst_bytes, o + 24);
++                let cy1 = read_f32(inst_bytes, o + 28);
++                let color = [
++                    read_f32(inst_bytes, o + 32),
++                    read_f32(inst_bytes, o + 36),
++                    read_f32(inst_bytes, o + 40),
++                    read_f32(inst_bytes, o + 44),
++                ];
++                let rescale_uv = read_f32(inst_bytes, o + 52).floor() as i32;
++                let u0 = read_f32(inst_bytes, o + 64);
++                let v0 = read_f32(inst_bytes, o + 68);
++                let u1 = read_f32(inst_bytes, o + 72);
++                let v1 = read_f32(inst_bytes, o + 76);
++                let flip_x = read_f32(inst_bytes, o + 112) != 0.0;
++                let flip_y = read_f32(inst_bytes, o + 116) != 0.0;
++
++                let dx0 = rx0.max(cx0);
++                let dy0 = ry0.max(cy0);
++                let dx1 = rx1.min(cx1);
++                let dy1 = ry1.min(cy1);
++                let Some((x, y, w, h)) = rect_from_min_max(dx0, dy0, dx1, dy1) else {
++                    continue;
++                };
++                if self.blend_enabled && self.current_blend_mode == 14 {
++                    cmds.push(DisplayCommand::ClipPush { x, y, w, h });
++                    cmds.push(DisplayCommand::Clear { bgra: 0 });
++                    cmds.push(DisplayCommand::ClipPop);
++                    continue;
++                }
++                if let Some(tex) = color_tex {
++                    let rw_f = (rx1 - rx0).abs().max(1.0);
++                    let rh_f = (ry1 - ry0).abs().max(1.0);
++                    let mut fx0 = (dx0 - rx0) / rw_f;
++                    let mut fx1 = (dx1 - rx0) / rw_f;
++                    let mut fy0 = (dy0 - ry0) / rh_f;
++                    let mut fy1 = (dy1 - ry0) / rh_f;
++                    if flip_x {
++                        fx0 = 1.0 - fx0;
++                        fx1 = 1.0 - fx1;
++                    }
++                    if flip_y {
++                        fy0 = 1.0 - fy0;
++                        fy1 = 1.0 - fy1;
++                    }
++                    let su0 = u0 + (u1 - u0) * fx0.min(fx1);
++                    let su1 = u0 + (u1 - u0) * fx0.max(fx1);
++                    let sv0 = v0 + (v1 - v0) * fy0.min(fy1);
++                    let sv1 = v0 + (v1 - v0) * fy0.max(fy1);
++                    let (tw, th) = if rescale_uv == 0 {
++                        (tex.width as f32, tex.height as f32)
++                    } else {
++                        (1.0, 1.0)
++                    };
++                    if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
++                        (su0 * tw).round() as i32,
++                        (sv0 * th).round() as i32,
++                        (su1 * tw).round() as i32,
++                        (sv1 * th).round() as i32,
++                        self.bound_swizzles[0] == 1,
++                    ) {
++                        cmds.push(DisplayCommand::TexturedRect {
++                            dst_x: x,
++                            dst_y: y,
++                            dst_w: w,
++                            dst_h: h,
++                            src_w: sw,
++                            src_h: sh,
++                            flip_x,
++                            flip_y,
++                            tint_bgra: pack_premul_bgra(color),
++                            premultiplied: true,
++                            blend: self.blend_enabled && self.current_blend_mode != 0,
++                            pixels,
++                        });
++                    }
++                } else {
++                    let bgra = premul_to_straight_bgra(color);
++                    if !self.blend_enabled || self.current_blend_mode == 0 {
++                        cmds.push(DisplayCommand::ClipPush { x, y, w, h });
++                        cmds.push(DisplayCommand::Clear { bgra: pack_premul_bgra(color) });
++                        cmds.push(DisplayCommand::ClipPop);
++                    } else {
++                        cmds.push(DisplayCommand::SolidRect { x, y, w, h, bgra });
++                    }
++                }
++            }
++            return Some(cmds);
++        }
++
++        // 2. `ps_clear` (`ClearInstance`: 32 bytes = rect[4], color[4])
++        if wr_name == "ps_clear" {
++            const STRIDE: usize = 32;
++            let count = instance_count.min(inst_bytes.len() / STRIDE);
++            if count == 0 {
++                return None;
++            }
++            let mut cmds = Vec::with_capacity(count * 3);
++            for i in 0..count {
++                let o = i * STRIDE;
++                let Some((x, y, w, h)) = rect_from_min_max(
++                    read_f32(inst_bytes, o),
++                    read_f32(inst_bytes, o + 4),
++                    read_f32(inst_bytes, o + 8),
++                    read_f32(inst_bytes, o + 12),
++                ) else {
++                    continue;
++                };
++                let c = [
++                    read_f32(inst_bytes, o + 16),
++                    read_f32(inst_bytes, o + 20),
++                    read_f32(inst_bytes, o + 24),
++                    read_f32(inst_bytes, o + 28),
++                ];
++                cmds.push(DisplayCommand::ClipPush { x, y, w, h });
++                cmds.push(DisplayCommand::Clear {
++                    bgra: pack_premul_bgra(c),
++                });
++                cmds.push(DisplayCommand::ClipPop);
++            }
++            return Some(cmds);
++        }
++
++        // 3. `cs_scale` (`ScalingInstance`: 32 bytes = dst_rect[4], src_rect[4])
++        if wr_name == "cs_scale" {
++            const STRIDE: usize = 32;
++            let count = instance_count.min(inst_bytes.len() / STRIDE);
++            if count == 0 {
++                return None;
++            }
++            let tex = self.loom.texture(self.bound_textures[0])?;
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * STRIDE;
++                let Some((dx, dy, dw, dh)) = rect_from_min_max(
++                    read_f32(inst_bytes, o),
++                    read_f32(inst_bytes, o + 4),
++                    read_f32(inst_bytes, o + 8),
++                    read_f32(inst_bytes, o + 12),
++                ) else {
++                    continue;
++                };
++                let sx0 = read_f32(inst_bytes, o + 16).round() as i32;
++                let sy0 = read_f32(inst_bytes, o + 20).round() as i32;
++                let sx1 = read_f32(inst_bytes, o + 24).round() as i32;
++                let sy1 = read_f32(inst_bytes, o + 28).round() as i32;
++                if let Some((sw, sh, pixels)) = tex.extract_sub_rect_bgra8_swizzled(
++                    sx0,
++                    sy0,
++                    sx1,
++                    sy1,
++                    self.bound_swizzles[0] == 1,
++                ) {
++                    cmds.push(DisplayCommand::TexturedRect {
++                        dst_x: dx,
++                        dst_y: dy,
++                        dst_w: dw,
++                        dst_h: dh,
++                        src_w: sw,
++                        src_h: sh,
++                        flip_x: false,
++                        flip_y: false,
++                        tint_bgra: 0xFFFF_FFFF,
++                        premultiplied: true,
++                        blend: false,
++                        pixels,
++                    });
++                }
++            }
++            return Some(cmds);
++        }
++
++        // 4. `cs_border_solid` / `cs_border_segment` (`BorderInstance`: task_origin[2], rect[4], color0[4], ...)
++        if wr_name == "cs_border_solid" || wr_name == "cs_border_segment" {
++            const MIN_STRIDE: usize = 56;
++            let count = instance_count.min(inst_bytes.len() / MIN_STRIDE);
++            if count == 0 {
++                return Some(Vec::new());
++            }
++            let stride = inst_bytes.len() / count;
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * stride;
++                let ox = read_f32(inst_bytes, o);
++                let oy = read_f32(inst_bytes, o + 4);
++                let Some((x, y, w, h)) = rect_from_min_max(
++                    ox + read_f32(inst_bytes, o + 8),
++                    oy + read_f32(inst_bytes, o + 12),
++                    ox + read_f32(inst_bytes, o + 16),
++                    oy + read_f32(inst_bytes, o + 20),
++                ) else {
++                    continue;
++                };
++                let c0 = [
++                    read_f32(inst_bytes, o + 24),
++                    read_f32(inst_bytes, o + 28),
++                    read_f32(inst_bytes, o + 32),
++                    read_f32(inst_bytes, o + 36),
++                ];
++                let flags = read_i32(inst_bytes, o + 56);
++                let segment = (flags & 0xFF) as u8;
++                let width_x = read_f32(inst_bytes, o + 60).round().max(1.0) as u32;
++                let width_y = read_f32(inst_bytes, o + 64).round().max(1.0) as u32;
++                let bgra = premul_to_straight_bgra(c0);
++                if segment <= 3 {
++                    cmds.push(DisplayCommand::BorderCorner {
++                        x,
++                        y,
++                        w,
++                        h,
++                        corner: segment,
++                        width_x,
++                        width_y,
++                        bgra,
++                    });
++                } else {
++                    cmds.push(DisplayCommand::SolidRect { x, y, w, h, bgra });
++                }
++            }
++            return Some(cmds);
++        }
++
++        // 4b. `cs_blur` (`BlurInstance`: 12 bytes = dst_task_addr, src_task_addr, blur_dir)
++        if wr_name == "cs_blur" {
++            const STRIDE: usize = 12;
++            let count = instance_count.min(inst_bytes.len() / STRIDE);
++            if count == 0 {
++                return Some(Vec::new());
++            }
++            let (Some(tasks), Some(color0)) = (
++                self.loom.texture(self.bound_textures[5]),
++                self.loom.texture(self.bound_textures[0]),
++            ) else {
++                return Some(Vec::new());
++            };
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * STRIDE;
++                let dst_task = read_i32(inst_bytes, o);
++                let src_task = read_i32(inst_bytes, o + 4);
++                let blur_dir = read_i32(inst_bytes, o + 8);
++                let (Some(dt_uv), Some(st_uv)) = (fetch_uv(dst_task, 2), fetch_uv(src_task, 2)) else {
++                    continue;
++                };
++                let (Some(dt0), Some(dt1), Some(st0)) = (
++                    tasks.fetch_vec4_f32(dt_uv.0, dt_uv.1),
++                    tasks.fetch_vec4_f32(dt_uv.0 + 1, dt_uv.1),
++                    tasks.fetch_vec4_f32(st_uv.0, st_uv.1),
++                ) else {
++                    continue;
++                };
++                let Some((dx, dy, dw, dh)) = rect_from_min_max(dt0[0], dt0[1], dt0[2], dt0[3]) else {
++                    continue;
++                };
++                let sx0 = st0[0].round() as i32;
++                let sy0 = st0[1].round() as i32;
++                let sx1 = st0[2].round() as i32;
++                let sy1 = st0[3].round() as i32;
++                let Some((sw, sh, mut pixels)) = color0.extract_sub_rect_bgra8_swizzled(
++                    sx0,
++                    sy0,
++                    sx1,
++                    sy1,
++                    self.bound_swizzles[0] == 1,
++                ) else {
++                    continue;
++                };
++                let radius = (dt1[0].round() as i32).clamp(0, 24) as usize;
++                if radius > 0 && sw > 0 && sh > 0 {
++                    let w = sw as usize;
++                    let h = sh as usize;
++                    let mut blurred = vec![0u32; pixels.len()];
++                    if blur_dir == 0 {
++                        for y in 0..h {
++                            let row = y * w;
++                            for x in 0..w {
++                                let x0 = x.saturating_sub(radius);
++                                let x1 = (x + radius + 1).min(w);
++                                let cnt = (x1 - x0) as u32;
++                                let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
++                                for ix in x0..x1 {
++                                    let p = pixels[row + ix];
++                                    sb += p & 0xFF;
++                                    sg += (p >> 8) & 0xFF;
++                                    sr += (p >> 16) & 0xFF;
++                                    sa += (p >> 24) & 0xFF;
++                                }
++                                blurred[row + x] = (sb / cnt)
++                                    | ((sg / cnt) << 8)
++                                    | ((sr / cnt) << 16)
++                                    | ((sa / cnt) << 24);
++                            }
++                        }
++                    } else {
++                        for y in 0..h {
++                            let y0 = y.saturating_sub(radius);
++                            let y1 = (y + radius + 1).min(h);
++                            let cnt = (y1 - y0) as u32;
++                            for x in 0..w {
++                                let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
++                                for iy in y0..y1 {
++                                    let p = pixels[iy * w + x];
++                                    sb += p & 0xFF;
++                                    sg += (p >> 8) & 0xFF;
++                                    sr += (p >> 16) & 0xFF;
++                                    sa += (p >> 24) & 0xFF;
++                                }
++                                blurred[y * w + x] = (sb / cnt)
++                                    | ((sg / cnt) << 8)
++                                    | ((sr / cnt) << 16)
++                                    | ((sa / cnt) << 24);
++                            }
++                        }
++                    }
++                    pixels = blurred;
++                }
++                cmds.push(DisplayCommand::TexturedRect {
++                    dst_x: dx,
++                    dst_y: dy,
++                    dst_w: dw,
++                    dst_h: dh,
++                    src_w: sw,
++                    src_h: sh,
++                    flip_x: false,
++                    flip_y: false,
++                    tint_bgra: 0xFFFF_FFFF,
++                    premultiplied: true,
++                    blend: false,
++                    pixels,
++                });
++            }
++            return Some(cmds);
++        }
++
++        // 5. `cs_clip_rectangle` (`aClipDeviceArea` first 4 floats of ClipRectInstance)
++        if wr_name == "cs_clip_rectangle" {
++            let count = instance_count;
++            let stride = inst_bytes.len() / count.max(1);
++            if stride < 16 {
++                return Some(Vec::new());
++            }
++            let write_mask_only = self.loom.active_target_is_r8()
++                && (!self.blend_enabled || self.current_blend_mode != 4);
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * stride;
++                let Some((x, y, w, h)) = rect_from_min_max(
++                    read_f32(inst_bytes, o),
++                    read_f32(inst_bytes, o + 4),
++                    read_f32(inst_bytes, o + 8),
++                    read_f32(inst_bytes, o + 12),
++                ) else {
++                    continue;
++                };
++                cmds.push(DisplayCommand::ClipMaskMultiply {
++                    x,
++                    y,
++                    w,
++                    h,
++                    radius_tl: 0,
++                    radius_tr: 0,
++                    radius_br: 0,
++                    radius_bl: 0,
++                    clip_out: false,
++                    write_mask_only,
++                });
++            }
++            return Some(cmds);
++        }
++
++        // 5b. `ps_quad_mask` (`MaskInstance`: 32 bytes = QuadInstance 16B + ClipData 16B)
++        if wr_name == "ps_quad_mask" {
++            const STRIDE: usize = 32;
++            let count = instance_count.min(inst_bytes.len() / STRIDE);
++            if count == 0 {
++                return Some(Vec::new());
++            }
++            let (Some(gbf), Some(gbi), Some(tasks), Some(xforms)) = (
++                self.loom.texture(self.bound_textures[10]),
++                self.loom.texture(self.bound_textures[11]),
++                self.loom.texture(self.bound_textures[5]),
++                self.loom.texture(self.bound_textures[4]),
++            ) else {
++                return Some(Vec::new());
++            };
++            let write_mask_only = self.loom.active_target_is_r8()
++                && (!self.blend_enabled || self.current_blend_mode != 4);
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * STRIDE;
++                let prim_i = read_i32(inst_bytes, o);
++                let prim_f = read_i32(inst_bytes, o + 4);
++                let flags = read_i32(inst_bytes, o + 8);
++                let task_addr = read_i32(inst_bytes, o + 12);
++                let clip_xf_id = read_i32(inst_bytes, o + 16);
++                let clip_addr = read_i32(inst_bytes, o + 20);
++                let part_idx = (flags >> 8) & 0xFF;
++                let quad_flags = (flags >> 24) & 0xFF;
++                if matches!(part_idx, 1..=4) {
++                    continue;
++                }
++                let (Some(h_uv), Some(t_uv)) = (fetch_uv(prim_i, 1), fetch_uv(task_addr, 2)) else {
++                    continue;
++                };
++                let (Some(hdr_i), Some(task0), Some(task1)) = (
++                    gbi.fetch_ivec4_i32(h_uv.0, h_uv.1),
++                    tasks.fetch_vec4_f32(t_uv.0, t_uv.1),
++                    tasks.fetch_vec4_f32(t_uv.0 + 1, t_uv.1),
++                ) else {
++                    continue;
++                };
++                let mut m = [
++                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
++                ];
++                if let Some(xf_uv) = fetch_uv(hdr_i[0] & 0x007f_ffff, 8) {
++                    for c in 0..4 {
++                        if let Some(col) = xforms.fetch_vec4_f32(xf_uv.0 + c as u32, xf_uv.1) {
++                            m[c * 4..c * 4 + 4].copy_from_slice(&col);
++                        }
++                    }
++                }
++                let (Some(p0), Some(p1)) = (fetch_uv(prim_f, 1), fetch_uv(prim_f + 1, 1)) else {
++                    continue;
++                };
++                let (Some(bounds), Some(clip)) = (
++                    gbf.fetch_vec4_f32(p0.0, p0.1),
++                    gbf.fetch_vec4_f32(p1.0, p1.1),
++                ) else {
++                    continue;
++                };
++                let local = [
++                    bounds[0].max(clip[0]),
++                    bounds[1].max(clip[1]),
++                    bounds[2].min(clip[2]),
++                    bounds[3].min(clip[3]),
++                ];
++                let qscale = if (quad_flags & 4) != 0 { 1.0 } else { task1[0] };
++                let drect = transform_local_rect(&m, local, task0, qscale, [task1[1], task1[2]]);
++                let Some((x, y, w, h)) = rect_from_min_max(drect[0], drect[1], drect[2], drect[3])
++                else {
++                    continue;
++                };
++                let (rtl, rtr, rbr, rbl, clip_out, full_rect) = if clip_addr >= 0 {
++                    let b0 = fetch_uv(clip_addr, 1)
++                        .and_then(|u| gbf.fetch_vec4_f32(u.0, u.1));
++                    let b1 = fetch_uv(clip_addr + 1, 1)
++                        .and_then(|u| gbf.fetch_vec4_f32(u.0, u.1))
++                        .unwrap_or([0.0; 4]);
++                    let b2 = fetch_uv(clip_addr + 2, 1)
++                        .and_then(|u| gbf.fetch_vec4_f32(u.0, u.1))
++                        .unwrap_or([0.0; 4]);
++                    let mapped_clip = b0.and_then(|cr| {
++                        let mut c_inv = [
++                            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
++                            0.0, 1.0,
++                        ];
++                        if let Some(cxf_uv) = fetch_uv(clip_xf_id & 0x007f_ffff, 8) {
++                            for c in 0..4 {
++                                if let Some(col) =
++                                    xforms.fetch_vec4_f32(cxf_uv.0 + 4 + c as u32, cxf_uv.1)
++                                {
++                                    c_inv[c * 4..c * 4 + 4].copy_from_slice(&col);
++                                }
++                            }
++                        }
++                        let mut cr_prim = [
++                            f32::INFINITY,
++                            f32::INFINITY,
++                            f32::NEG_INFINITY,
++                            f32::NEG_INFINITY,
++                        ];
++                        for (cx, cy) in [
++                            (cr[0], cr[1]),
++                            (cr[2], cr[1]),
++                            (cr[0], cr[3]),
++                            (cr[2], cr[3]),
++                        ] {
++                            let wx = c_inv[0] * cx + c_inv[4] * cy + c_inv[12];
++                            let wy = c_inv[1] * cx + c_inv[5] * cy + c_inv[13];
++                            let ww = c_inv[3] * cx + c_inv[7] * cy + c_inv[15];
++                            let (px, py) =
++                                if ww.abs() > 1e-6 { (wx / ww, wy / ww) } else { (wx, wy) };
++                            cr_prim[0] = cr_prim[0].min(px);
++                            cr_prim[1] = cr_prim[1].min(py);
++                            cr_prim[2] = cr_prim[2].max(px);
++                            cr_prim[3] = cr_prim[3].max(py);
++                        }
++                        let cd = transform_local_rect_unclamped(
++                            &m,
++                            cr_prim,
++                            task0,
++                            qscale,
++                            [task1[1], task1[2]],
++                        );
++                        rect_from_min_max(cd[0], cd[1], cd[2], cd[3])
++                    });
++                    if self.bound_program_fast_path {
++                        let r = (b1[0] * qscale).round().max(0.0) as u32;
++                        (r, r, r, r, b2[0] >= 0.5, mapped_clip)
++                    } else {
++                        let b3 = fetch_uv(clip_addr + 3, 1)
++                            .and_then(|u| gbf.fetch_vec4_f32(u.0, u.1))
++                            .unwrap_or([0.0; 4]);
++                        (
++                            (b1[0].max(b1[1]) * qscale).round().max(0.0) as u32,
++                            (b1[2].max(b1[3]) * qscale).round().max(0.0) as u32,
++                            (b2[2].max(b2[3]) * qscale).round().max(0.0) as u32,
++                            (b2[0].max(b2[1]) * qscale).round().max(0.0) as u32,
++                            b3[0] >= 0.5,
++                            mapped_clip,
++                        )
++                    }
++                } else {
++                    (0, 0, 0, 0, false, None)
++                };
++                let (mx, my, mw, mh) = full_rect.unwrap_or((x, y, w, h));
++                let needs_tile_clip = mx != x || my != y || mw != w || mh != h;
++                if needs_tile_clip {
++                    cmds.push(DisplayCommand::ClipPush { x, y, w, h });
++                }
++                cmds.push(DisplayCommand::ClipMaskMultiply {
++                    x: mx,
++                    y: my,
++                    w: mw,
++                    h: mh,
++                    radius_tl: rtl,
++                    radius_tr: rtr,
++                    radius_br: rbr,
++                    radius_bl: rbl,
++                    clip_out,
++                    write_mask_only,
++                });
++                if needs_tile_clip {
++                    cmds.push(DisplayCommand::ClipPop);
++                }
++            }
++            return Some(cmds);
++        }
++
++        // 6. `ps_quad*` (`QuadInstance`: 16 bytes + sGpuBufferF[10] + sGpuBufferI[11] + sRenderTasks[5] + sTransformPalette[4])
++        if wr_name.starts_with("ps_quad") {
++            const STRIDE: usize = 16;
++            let count = instance_count.min(inst_bytes.len() / STRIDE);
++            if count == 0 {
++                return None;
++            }
++            let gbf = self.loom.texture(self.bound_textures[10])?;
++            let gbi = self.loom.texture(self.bound_textures[11])?;
++            let tasks = self.loom.texture(self.bound_textures[5])?;
++            let xforms = self.loom.texture(self.bound_textures[4])?;
++            let color0 = self.loom.texture(self.bound_textures[0]);
++
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * STRIDE;
++                let prim_i = read_i32(inst_bytes, o);
++                let prim_f = read_i32(inst_bytes, o + 4);
++                let flags = read_i32(inst_bytes, o + 8);
++                let task_addr = read_i32(inst_bytes, o + 12);
++                let seg_idx = flags & 0xFF;
++                let part_idx = (flags >> 8) & 0xFF;
++                let quad_flags = (flags >> 24) & 0xFF;
++                if matches!(part_idx, 1..=4) {
++                    continue;
++                }
++
++                let (Some(h_uv), Some(t_uv)) = (fetch_uv(prim_i, 1), fetch_uv(task_addr, 2)) else {
++                    continue;
++                };
++                let Some(hdr_i) = gbi.fetch_ivec4_i32(h_uv.0, h_uv.1) else {
++                    continue;
++                };
++                let Some(task0) = tasks.fetch_vec4_f32(t_uv.0, t_uv.1) else {
++                    continue;
++                };
++                let Some(task1) = tasks.fetch_vec4_f32(t_uv.0 + 1, t_uv.1) else {
++                    continue;
++                };
++                let mut m = [
++                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
++                ];
++                if let Some(xf_uv) = fetch_uv(hdr_i[0] & 0x007f_ffff, 8) {
++                    for c in 0..4 {
++                        if let Some(col) = xforms.fetch_vec4_f32(xf_uv.0 + c as u32, xf_uv.1) {
++                            m[c * 4..c * 4 + 4].copy_from_slice(&col);
++                        }
++                    }
++                }
++                let Some(p_uv0) = fetch_uv(prim_f, 1) else {
++                    continue;
++                };
++                let Some(p_uv1) = fetch_uv(prim_f + 1, 1) else {
++                    continue;
++                };
++                let Some(p_uv3) = fetch_uv(prim_f + 3, 1) else {
++                    continue;
++                };
++                let (Some(bounds), Some(clip), Some(color)) = (
++                    gbf.fetch_vec4_f32(p_uv0.0, p_uv0.1),
++                    gbf.fetch_vec4_f32(p_uv1.0, p_uv1.1),
++                    gbf.fetch_vec4_f32(p_uv3.0, p_uv3.1),
++                ) else {
++                    continue;
++                };
++                let mut unclipped_local = bounds;
++                let mut local = clamp_rect_to(bounds, clip);
++                let mut uv_rect = [0.0f32; 4];
++                if seg_idx != 0xFF {
++                    if let (Some(s0_uv), Some(s1_uv)) = (
++                        fetch_uv(prim_f + 4 + seg_idx * 2, 1),
++                        fetch_uv(prim_f + 5 + seg_idx * 2, 1),
++                    ) {
++                        if let Some(sr) = gbf.fetch_vec4_f32(s0_uv.0, s0_uv.1) {
++                            unclipped_local = sr;
++                            local = clamp_rect_to(sr, clip);
++                        }
++                        if let Some(suv) = gbf.fetch_vec4_f32(s1_uv.0, s1_uv.1) {
++                            uv_rect = suv;
++                        }
++                    }
++                }
++                let quad_scale = if (quad_flags & 4) != 0 { 1.0 } else { task1[0] };
++                let drect_unclamped = transform_local_rect_unclamped(
++                    &m,
++                    local,
++                    task0,
++                    quad_scale,
++                    [task1[1], task1[2]],
++                );
++                let drect = clamp_rect_to(drect_unclamped, task0);
++                let Some((x, y, w, h)) = rect_from_min_max(drect[0], drect[1], drect[2], drect[3])
++                else {
++                    continue;
++                };
++                if uv_rect[0] != uv_rect[2] && uv_rect[1] != uv_rect[3] {
++                    let uv_local = crop_uv_to_rect(uv_rect, unclipped_local, local);
++                    let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                    if let Some(tex) = color0 {
++                        if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
++                            uv_cropped[0].round() as i32,
++                            uv_cropped[1].round() as i32,
++                            uv_cropped[2].round() as i32,
++                            uv_cropped[3].round() as i32,
++                            self.bound_swizzles[0] == 1,
++                        ) {
++                            if self.blend_enabled && self.current_blend_mode == 4 {
++                                cmds.push(DisplayCommand::MultiplyTextured {
++                                    dst_x: x,
++                                    dst_y: y,
++                                    dst_w: w,
++                                    dst_h: h,
++                                    src_w: sw,
++                                    src_h: sh,
++                                    pixels,
++                                });
++                            } else if (quad_flags & 16) != 0
++                                || tex.format == LoomTextureFormat::R8
++                            {
++                                cmds.push(DisplayCommand::AlphaGlyphBlit {
++                                    dst_x: x,
++                                    dst_y: y,
++                                    dst_w: w,
++                                    dst_h: h,
++                                    src_w: sw,
++                                    src_h: sh,
++                                    color_bgra: premul_to_straight_bgra(color),
++                                    is_alpha_mask: true,
++                                    pixels,
++                                });
++                            } else {
++                                cmds.push(DisplayCommand::TexturedRect {
++                                    dst_x: x,
++                                    dst_y: y,
++                                    dst_w: w,
++                                    dst_h: h,
++                                    src_w: sw,
++                                    src_h: sh,
++                                    flip_x: false,
++                                    flip_y: false,
++                                    tint_bgra: 0xFFFF_FFFF,
++                                    premultiplied: true,
++                                    blend: self.blend_enabled && self.current_blend_mode != 0,
++                                    pixels,
++                                });
++                            }
++                            continue;
++                        }
++                    }
++                    // Textured / mask quad had missing texture — do not paint SolidRect(WHITE).
++                    continue;
++                }
++                if self.blend_enabled && self.current_blend_mode == 14 {
++                    cmds.push(DisplayCommand::ClipPush { x, y, w, h });
++                    cmds.push(DisplayCommand::Clear { bgra: 0 });
++                    cmds.push(DisplayCommand::ClipPop);
++                    continue;
++                }
++                if (quad_flags & 16) == 0
++                    && (!self.blend_enabled || self.current_blend_mode != 4)
++                    && (wr_name == "ps_quad_textured" || wr_name == "ps_quad")
++                {
++                    cmds.push(DisplayCommand::SolidRect {
++                        x,
++                        y,
++                        w,
++                        h,
++                        bgra: premul_to_straight_bgra(color),
++                    });
++                }
++            }
++            return Some(cmds);
++        }
++
++        // 6b. `cs_clip_box_shadow` (`ClipMaskInstanceBoxShadow`)
++        if wr_name == "cs_clip_box_shadow" {
++            let count = instance_count;
++            let stride = inst_bytes.len() / count.max(1);
++            if stride < 44 {
++                return Some(Vec::new());
++            }
++            let write_mask_only = self.loom.active_target_is_r8()
++                && (!self.blend_enabled || self.current_blend_mode != 4);
++            let gpu_cache = self.loom.texture(self.bound_textures[3]);
++            let color0 = self.loom.texture(self.bound_textures[0]);
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * stride;
++                let sub_x0 = read_f32(inst_bytes, o);
++                let sub_y0 = read_f32(inst_bytes, o + 4);
++                let sub_x1 = read_f32(inst_bytes, o + 8);
++                let sub_y1 = read_f32(inst_bytes, o + 12);
++                let ox = read_f32(inst_bytes, o + 16);
++                let oy = read_f32(inst_bytes, o + 20);
++                let Some((x, y, w, h)) =
++                    rect_from_min_max(ox + sub_x0, oy + sub_y0, ox + sub_x1, oy + sub_y1)
++                else {
++                    continue;
++                };
++                if stride >= 64 {
++                    let res_x = u16::from_le_bytes([inst_bytes[o + 44], inst_bytes[o + 45]]) as u32;
++                    let res_y = u16::from_le_bytes([inst_bytes[o + 46], inst_bytes[o + 47]]) as u32;
++                    let clip_mode = read_i32(inst_bytes, o + 56);
++                    if let (Some(gc), Some(tex)) = (gpu_cache, color0) {
++                        if let Some(uv) = gc.fetch_vec4_f32(res_x, res_y) {
++                            if let Some((sw, sh, mut pixels)) = tex.extract_sub_rect_bgra8_swizzled(
++                                uv[0].round() as i32,
++                                uv[1].round() as i32,
++                                uv[2].round() as i32,
++                                uv[3].round() as i32,
++                                self.bound_swizzles[0] == 1,
++                            ) {
++                                if clip_mode != 0 {
++                                    for p in &mut pixels {
++                                        let cov = 255u32.saturating_sub((*p >> 24) & 0xFF);
++                                        *p = cov | (cov << 8) | (cov << 16) | (cov << 24);
++                                    }
++                                }
++                                if write_mask_only {
++                                    cmds.push(DisplayCommand::TexturedRect {
++                                        dst_x: x,
++                                        dst_y: y,
++                                        dst_w: w,
++                                        dst_h: h,
++                                        src_w: sw,
++                                        src_h: sh,
++                                        flip_x: false,
++                                        flip_y: false,
++                                        tint_bgra: 0xFFFF_FFFF,
++                                        premultiplied: true,
++                                        blend: false,
++                                        pixels,
++                                    });
++                                } else {
++                                    cmds.push(DisplayCommand::MultiplyTextured {
++                                        dst_x: x,
++                                        dst_y: y,
++                                        dst_w: w,
++                                        dst_h: h,
++                                        src_w: sw,
++                                        src_h: sh,
++                                        pixels,
++                                    });
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            return Some(cmds);
++        }
++
++        // 6c. `cs_line_decoration`, `cs_fast_linear_gradient`, and remaining non-PrimitiveHeader shaders
++        if wr_name == "cs_line_decoration" {
++            let count = instance_count;
++            let stride = inst_bytes.len() / count.max(1);
++            if stride < 28 {
++                return Some(Vec::new());
++            }
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * stride;
++                let Some((x, y, w, h)) = rect_from_min_max(
++                    read_f32(inst_bytes, o),
++                    read_f32(inst_bytes, o + 4),
++                    read_f32(inst_bytes, o + 8),
++                    read_f32(inst_bytes, o + 12),
++                ) else {
++                    continue;
++                };
++                cmds.push(DisplayCommand::SolidRect {
++                    x,
++                    y,
++                    w,
++                    h,
++                    bgra: 0xFFFF_FFFF,
++                });
++            }
++            return Some(cmds);
++        }
++
++        if wr_name == "cs_fast_linear_gradient" {
++            let count = instance_count;
++            let stride = inst_bytes.len() / count.max(1);
++            if stride < 52 {
++                return Some(Vec::new());
++            }
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * stride;
++                let Some((x, y, w, h)) = rect_from_min_max(
++                    read_f32(inst_bytes, o),
++                    read_f32(inst_bytes, o + 4),
++                    read_f32(inst_bytes, o + 8),
++                    read_f32(inst_bytes, o + 12),
++                ) else {
++                    continue;
++                };
++                let c0 = [
++                    read_f32(inst_bytes, o + 16),
++                    read_f32(inst_bytes, o + 20),
++                    read_f32(inst_bytes, o + 24),
++                    read_f32(inst_bytes, o + 28),
++                ];
++                let c1 = [
++                    read_f32(inst_bytes, o + 32),
++                    read_f32(inst_bytes, o + 36),
++                    read_f32(inst_bytes, o + 40),
++                    read_f32(inst_bytes, o + 44),
++                ];
++                let axis_select = read_f32(inst_bytes, o + 48);
++                cmds.push(DisplayCommand::LinearGradient {
++                    x,
++                    y,
++                    w,
++                    h,
++                    start_bgra: premul_to_straight_bgra(c0),
++                    end_bgra: premul_to_straight_bgra(c1),
++                    vertical: axis_select >= 0.5,
++                });
++            }
++            return Some(cmds);
++        }
++
++        if matches!(
++            wr_name,
++            "cs_linear_gradient"
++                | "cs_radial_gradient"
++                | "cs_conic_gradient"
++                | "cs_svg_filter"
++                | "cs_svg_filter_node"
++                | "ps_copy"
++        ) {
++            return Some(Vec::new());
++        }
++
++        // 6d. `ps_split_composite` (`SplitCompositeInstance`: 16 bytes)
++        if wr_name == "ps_split_composite" {
++            const STRIDE: usize = 16;
++            let count = instance_count.min(inst_bytes.len() / STRIDE);
++            if count == 0 {
++                return Some(Vec::new());
++            }
++            let (Some(ph_f), Some(ph_i), Some(xforms), Some(tasks), Some(gc), Some(tex)) = (
++                self.loom.texture(self.bound_textures[7]),
++                self.loom.texture(self.bound_textures[8]),
++                self.loom.texture(self.bound_textures[4]),
++                self.loom.texture(self.bound_textures[5]),
++                self.loom.texture(self.bound_textures[3]),
++                self.loom.texture(self.bound_textures[0]),
++            ) else {
++                return Some(Vec::new());
++            };
++            let mut cmds = Vec::with_capacity(count);
++            for i in 0..count {
++                let o = i * STRIDE;
++                let prim_addr = read_i32(inst_bytes, o);
++                let poly_addr = read_i32(inst_bytes, o + 4);
++                let task_addr = read_i32(inst_bytes, o + 12);
++                let (Some(_phf_uv), Some(phi_uv), Some(t_uv), Some(g_uv)) = (
++                    fetch_uv(prim_addr, 2),
++                    fetch_uv(prim_addr, 2),
++                    fetch_uv(task_addr, 2),
++                    fetch_uv(poly_addr, 1),
++                ) else {
++                    continue;
++                };
++                let (Some(phi0), Some(phi1), Some(task0), Some(task1), Some(g0), Some(g1)) = (
++                    ph_i.fetch_ivec4_i32(phi_uv.0, phi_uv.1),
++                    ph_i.fetch_ivec4_i32(phi_uv.0 + 1, phi_uv.1),
++                    tasks.fetch_vec4_f32(t_uv.0, t_uv.1),
++                    tasks.fetch_vec4_f32(t_uv.0 + 1, t_uv.1),
++                    gc.fetch_vec4_f32(g_uv.0, g_uv.1),
++                    fetch_uv(poly_addr + 1, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)),
++                ) else {
++                    continue;
++                };
++                let mut m = [
++                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
++                ];
++                if let Some(xf_uv) = fetch_uv(phi0[2] & 0x007f_ffff, 8) {
++                    for c in 0..4 {
++                        if let Some(col) = xforms.fetch_vec4_f32(xf_uv.0 + c as u32, xf_uv.1) {
++                            m[c * 4..c * 4 + 4].copy_from_slice(&col);
++                        }
++                    }
++                }
++                let local = [
++                    g0[0].min(g0[2]).min(g1[0]).min(g1[2]),
++                    g0[1].min(g0[3]).min(g1[1]).min(g1[3]),
++                    g0[0].max(g0[2]).max(g1[0]).max(g1[2]),
++                    g0[1].max(g0[3]).max(g1[1]).max(g1[3]),
++                ];
++                let drect_unclamped = transform_local_rect_unclamped(
++                    &m,
++                    local,
++                    task0,
++                    task1[0],
++                    [task1[1], task1[2]],
++                );
++                let drect = clamp_rect_to(drect_unclamped, task0);
++                let Some((x, y, w, h)) = rect_from_min_max(drect[0], drect[1], drect[2], drect[3])
++                else {
++                    continue;
++                };
++                if let Some(uv) = fetch_uv(phi1[0], 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)) {
++                    let uv_cropped = crop_uv_to_rect(uv, drect_unclamped, drect);
++                    if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
++                        uv_cropped[0].round() as i32,
++                        uv_cropped[1].round() as i32,
++                        uv_cropped[2].round() as i32,
++                        uv_cropped[3].round() as i32,
++                        self.bound_swizzles[0] == 1,
++                    ) {
++                        cmds.push(DisplayCommand::TexturedRect {
++                            dst_x: x,
++                            dst_y: y,
++                            dst_w: w,
++                            dst_h: h,
++                            src_w: sw,
++                            src_h: sh,
++                            flip_x: false,
++                            flip_y: false,
++                            tint_bgra: 0xFFFF_FFFF,
++                            premultiplied: true,
++                            blend: true,
++                            pixels,
++                        });
++                    }
++                }
++            }
++            let _ = ph_f;
++            return Some(cmds);
++        }
++
++        // 7. Primitive instance shaders (`PrimitiveInstanceData`: 16 bytes)
++        const PRIM_STRIDE: usize = 16;
++        let count = instance_count.min(inst_bytes.len() / PRIM_STRIDE);
++        if count == 0 {
++            return None;
++        }
++        let ph_f = self.loom.texture(self.bound_textures[7])?;
++        let ph_i = self.loom.texture(self.bound_textures[8])?;
++        let xforms = self.loom.texture(self.bound_textures[4])?;
++        let tasks = self.loom.texture(self.bound_textures[5])?;
++        let gpu_cache = self.loom.texture(self.bound_textures[3]);
++        let color0 = self.loom.texture(self.bound_textures[0]);
++
++        let mut cmds = Vec::with_capacity(count);
++        for i in 0..count {
++            let o = i * PRIM_STRIDE;
++            let prim_addr = read_i32(inst_bytes, o);
++            let clip_addr = read_i32(inst_bytes, o + 4);
++            let seg_flags = read_i32(inst_bytes, o + 8);
++            let res_kind = read_i32(inst_bytes, o + 12);
++
++            let (Some(phf_uv), Some(phi_uv)) = (fetch_uv(prim_addr, 2), fetch_uv(prim_addr, 2))
++            else {
++                continue;
++            };
++            let (Some(local_rect), Some(local_clip)) = (
++                ph_f.fetch_vec4_f32(phf_uv.0, phf_uv.1),
++                ph_f.fetch_vec4_f32(phf_uv.0 + 1, phf_uv.1),
++            ) else {
++                continue;
++            };
++            let (Some(phi0), Some(phi1)) = (
++                ph_i.fetch_ivec4_i32(phi_uv.0, phi_uv.1),
++                ph_i.fetch_ivec4_i32(phi_uv.0 + 1, phi_uv.1),
++            ) else {
++                continue;
++            };
++            let specific_addr = phi0[1];
++            let transform_id = phi0[2];
++            let pic_task_addr = phi0[3];
++
++            let mut m = [
++                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
++            ];
++            if let Some(xf_uv) = fetch_uv(transform_id & 0x007f_ffff, 8) {
++                for c in 0..4 {
++                    if let Some(col) = xforms.fetch_vec4_f32(xf_uv.0 + c as u32, xf_uv.1) {
++                        m[c * 4..c * 4 + 4].copy_from_slice(&col);
++                    }
++                }
++            }
++            let Some(t_uv) = fetch_uv(pic_task_addr, 2) else {
++                continue;
++            };
++            let (Some(task0), Some(task1)) = (
++                tasks.fetch_vec4_f32(t_uv.0, t_uv.1),
++                tasks.fetch_vec4_f32(t_uv.0 + 1, t_uv.1),
++            ) else {
++                continue;
++            };
++
++            if wr_name == "ps_text_run" || wr_name == "debug_font" {
++                let Some(gc) = gpu_cache else { continue };
++                let glyph_index = seg_flags & 0xFFFF;
++                let color_mode = (seg_flags >> 16) & 0xFF;
++                let res_addr = res_kind & 0x00FF_FFFF;
++                let Some(tr_uv) = fetch_uv(specific_addr, 1) else {
++                    continue;
++                };
++                let color = gc.fetch_vec4_f32(tr_uv.0, tr_uv.1).unwrap_or([0.0, 0.0, 0.0, 1.0]);
++
++                let glyph_word = specific_addr + 1 + (glyph_index / 2);
++                let Some(gl_uv) = fetch_uv(glyph_word, 1) else {
++                    continue;
++                };
++                let gl_vec = gc.fetch_vec4_f32(gl_uv.0, gl_uv.1).unwrap_or([0.0; 4]);
++                let g_off = if (glyph_index & 1) == 0 {
++                    [gl_vec[0] + local_rect[0], gl_vec[1] + local_rect[1]]
++                } else {
++                    [gl_vec[2] + local_rect[0], gl_vec[3] + local_rect[1]]
++                };
++
++                let Some(res_uv) = fetch_uv(res_addr, 1) else {
++                    continue;
++                };
++                let Some(res_uv_rect) = gc.fetch_vec4_f32(res_uv.0, res_uv.1) else {
++                    continue;
++                };
++                let res_off_scale = fetch_uv(res_addr + 1, 1)
++                    .and_then(|u| gc.fetch_vec4_f32(u.0, u.1))
++                    .unwrap_or([0.0, 0.0, 1.0, 0.0]);
++                let (gx0, gy0, gx1, gy1) = if self.bound_program_glyph_transform {
++                    let a = m[0] * task1[0];
++                    let b = m[4] * task1[0];
++                    let c = m[1] * task1[0];
++                    let d = m[5] * task1[0];
++                    let det = a * d - b * c;
++                    if det.abs() > 1e-8 {
++                        let inv_det = 1.0 / det;
++                        let ia = d * inv_det;
++                        let ib = -b * inv_det;
++                        let ic = -c * inv_det;
++                        let id = a * inv_det;
++                        let rgo_x = (a * g_off[0] + b * g_off[1] + 0.5).floor();
++                        let rgo_y = (c * g_off[0] + d * g_off[1] + 0.5).floor();
++                        let tx = m[12] * task1[0];
++                        let ty = m[13] * task1[0];
++                        let rto_x = (a * local_rect[2] + b * local_rect[3] + tx + 0.5).floor() - tx;
++                        let rto_y = (c * local_rect[2] + d * local_rect[3] + ty + 0.5).floor() - ty;
++                        let gox = res_off_scale[0] + rgo_x + rto_x;
++                        let goy = res_off_scale[1] + rgo_y + rto_y;
++                        let gpx1 = gox + (res_uv_rect[2] - res_uv_rect[0]);
++                        let gpy1 = goy + (res_uv_rect[3] - res_uv_rect[1]);
++                        let cx = 0.5 * (gox + gpx1);
++                        let cy = 0.5 * (goy + gpy1);
++                        let hx = 0.5 * (gpx1 - gox);
++                        let hy = 0.5 * (gpy1 - goy);
++                        let lcx = ia * cx + ib * cy;
++                        let lcy = ic * cx + id * cy;
++                        let rx = ia.abs() * hx + ib.abs() * hy;
++                        let ry = ic.abs() * hx + id.abs() * hy;
++                        (lcx - rx, lcy - ry, lcx + rx, lcy + ry)
++                    } else {
++                        (0.0, 0.0, 0.0, 0.0)
++                    }
++                } else {
++                    let res_scale = res_off_scale[2].max(0.01);
++                    let raster_scale = ((phi1[0] as f32) / 65535.0).max(0.01);
++                    let glyph_raster_scale = (raster_scale * task1[0]).max(0.01);
++                    let glyph_scale_inv = res_scale / glyph_raster_scale;
++                    let rgo_x = (g_off[0] * glyph_raster_scale + 0.5).floor() / res_scale;
++                    let rgo_y = (g_off[1] * glyph_raster_scale + 0.5).floor() / res_scale;
++                    let text_off_x = local_rect[2];
++                    let text_off_y = local_rect[3];
++                    let x0 = glyph_scale_inv * (res_off_scale[0] + rgo_x) + text_off_x;
++                    let y0 = glyph_scale_inv * (res_off_scale[1] + rgo_y) + text_off_y;
++                    (
++                        x0,
++                        y0,
++                        x0 + glyph_scale_inv * (res_uv_rect[2] - res_uv_rect[0]),
++                        y0 + glyph_scale_inv * (res_uv_rect[3] - res_uv_rect[1]),
++                    )
++                };
++                let clipped_glyph = clamp_rect_to([gx0, gy0, gx1, gy1], local_clip);
++                let drect_unclamped = transform_local_rect_unclamped(
++                    &m,
++                    clipped_glyph,
++                    task0,
++                    task1[0],
++                    [task1[1], task1[2]],
++                );
++                let drect = clamp_rect_to(drect_unclamped, task0);
++                let Some((x, y, w, h)) = rect_from_min_max(drect[0], drect[1], drect[2], drect[3])
++                else {
++                    continue;
++                };
++                let uv_local = crop_uv_to_rect(res_uv_rect, [gx0, gy0, gx1, gy1], clipped_glyph);
++                let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                if let Some(tex) = color0 {
++                    if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
++                        uv_cropped[0].round() as i32,
++                        uv_cropped[1].round() as i32,
++                        uv_cropped[2].round() as i32,
++                        uv_cropped[3].round() as i32,
++                        false,
++                    ) {
++                        cmds.push(DisplayCommand::AlphaGlyphBlit {
++                            dst_x: x,
++                            dst_y: y,
++                            dst_w: w,
++                            dst_h: h,
++                            src_w: sw,
++                            src_h: sh,
++                            color_bgra: premul_to_straight_bgra(color),
++                            is_alpha_mask: color_mode != 3,
++                            pixels,
++                        });
++                    }
++                }
++                continue;
++            }
++
++            let segment_index = seg_flags & 0xFFFF;
++            let vecs_per_specific_brush = match wr_name {
++                "brush_solid" => 1,
++                "brush_linear_gradient" => 2,
++                _ => 3,
++            };
++            let (unclipped_prim_local, prim_local) = if segment_index != 0xFFFF {
++                if let Some(gc) = gpu_cache {
++                    let seg_addr = specific_addr + vecs_per_specific_brush + segment_index * 2;
++                    if let Some(s_uv) = fetch_uv(seg_addr, 1) {
++                        if let Some(s0) = gc.fetch_vec4_f32(s_uv.0, s_uv.1) {
++                            let seg_unclipped = [
++                                s0[0] + local_rect[0],
++                                s0[1] + local_rect[1],
++                                s0[2] + local_rect[0],
++                                s0[3] + local_rect[1],
++                            ];
++                            (seg_unclipped, clamp_rect_to(seg_unclipped, local_clip))
++                        } else {
++                            (local_rect, clamp_rect_to(local_rect, local_clip))
++                        }
++                    } else {
++                        (local_rect, clamp_rect_to(local_rect, local_clip))
++                    }
++                } else {
++                    (local_rect, clamp_rect_to(local_rect, local_clip))
++                }
++            } else {
++                (local_rect, clamp_rect_to(local_rect, local_clip))
++            };
++
++            let drect_unclamped = transform_local_rect_unclamped(
++                &m,
++                prim_local,
++                task0,
++                task1[0],
++                [task1[1], task1[2]],
++            );
++            let drect = clamp_rect_to(drect_unclamped, task0);
++            let Some((x, y, w, h)) = rect_from_min_max(drect[0], drect[1], drect[2], drect[3])
++            else {
++                continue;
++            };
++
++            match wr_name {
++                "brush_solid" => {
++                    if self.blend_enabled && self.current_blend_mode == 14 {
++                        let mut masked = false;
++                        if clip_addr >= 0 {
++                            if let (Some(c_uv), Some(clip_tex)) = (
++                                fetch_uv(clip_addr, 2),
++                                self.loom.texture(self.bound_textures[9]),
++                            ) {
++                                if let Some(ct0) = tasks.fetch_vec4_f32(c_uv.0, c_uv.1) {
++                                    if let Some((sw, sh, pixels)) = clip_tex
++                                        .extract_sub_rect_bgra8_swizzled(
++                                            ct0[0].round() as i32,
++                                            ct0[1].round() as i32,
++                                            ct0[2].round() as i32,
++                                            ct0[3].round() as i32,
++                                            false,
++                                        )
++                                    {
++                                        cmds.push(DisplayCommand::DestOutMask {
++                                            dst_x: x,
++                                            dst_y: y,
++                                            dst_w: w,
++                                            dst_h: h,
++                                            src_w: sw,
++                                            src_h: sh,
++                                            pixels,
++                                        });
++                                        masked = true;
++                                    }
++                                }
++                            }
++                        }
++                        if !masked {
++                            cmds.push(DisplayCommand::ClipPush { x, y, w, h });
++                            cmds.push(DisplayCommand::Clear { bgra: 0 });
++                            cmds.push(DisplayCommand::ClipPop);
++                        }
++                        continue;
++                    }
++                    let opacity = ((phi1[0] as f32) / 65535.0).clamp(0.0, 1.0);
++                    let mut c = gpu_cache
++                        .and_then(|gc| fetch_uv(specific_addr, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                        .unwrap_or([1.0, 1.0, 1.0, 1.0]);
++                    for v in &mut c {
++                        *v *= opacity;
++                    }
++                    cmds.push(DisplayCommand::SolidRect {
++                        x,
++                        y,
++                        w,
++                        h,
++                        bgra: premul_to_straight_bgra(c),
++                    });
++                }
++                "brush_image" | "brush_yuv_image" => {
++                    let res_addr = res_kind & 0x00FF_FFFF;
++                    let brush_flags = (seg_flags >> 16) & 0x0FFF;
++                    let color_mode = phi1[0] & 0xFFFF;
++                    let alpha_type = (phi1[0] >> 16) & 0xFFFF;
++                    let opacity = ((phi1[2] as f32) / 65535.0).clamp(0.0, 1.0);
++                    let mut color = gpu_cache
++                        .and_then(|gc| fetch_uv(specific_addr, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                        .unwrap_or([1.0, 1.0, 1.0, 1.0]);
++                    if alpha_type == 0 {
++                        color[3] *= opacity;
++                    } else {
++                        for v in &mut color {
++                            *v *= opacity;
++                        }
++                    }
++                    if let (Some(gc), Some(tex)) = (gpu_cache, color0) {
++                        if let Some(mut uv) = fetch_uv(res_addr, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)) {
++                            if segment_index != 0xFFFF && (brush_flags & 2) != 0 && (brush_flags & 512) != 0 {
++                                let seg_data_addr = specific_addr + 3 + segment_index * 2 + 1;
++                                if let Some(sd_uv) = fetch_uv(seg_data_addr, 1) {
++                                    if let Some(sd) = gc.fetch_vec4_f32(sd_uv.0, sd_uv.1) {
++                                        let uw = uv[2] - uv[0];
++                                        let uh = uv[3] - uv[1];
++                                        uv = [
++                                            uv[0] + sd[0] * uw,
++                                            uv[1] + sd[1] * uh,
++                                            uv[0] + sd[2] * uw,
++                                            uv[1] + sd[3] * uh,
++                                        ];
++                                    }
++                                }
++                            }
++                            let uv_base_rect = if segment_index != 0xFFFF && (brush_flags & 2) != 0 {
++                                unclipped_prim_local
++                            } else {
++                                local_rect
++                            };
++                            let quad_extra = if phi1[1] == 1 {
++                                fetch_uv(res_addr + 2, 1)
++                                    .and_then(|u| gc.fetch_vec4_f32(u.0, u.1))
++                                    .zip(fetch_uv(res_addr + 3, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                    .zip(fetch_uv(res_addr + 4, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                    .zip(fetch_uv(res_addr + 5, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                    .map(|(((tl, tr), bl), br)| (tl, tr, bl, br))
++                            } else {
++                                None
++                            };
++                            let uv_local = crop_uv_to_rect_quad(uv, uv_base_rect, prim_local, quad_extra);
++                            let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                            if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
++                                uv_cropped[0].round() as i32,
++                                uv_cropped[1].round() as i32,
++                                uv_cropped[2].round() as i32,
++                                uv_cropped[3].round() as i32,
++                                self.bound_swizzles[0] == 1,
++                            ) {
++                                if color_mode == 0
++                                    || color_mode == 2
++                                    || tex.format == LoomTextureFormat::R8
++                                {
++                                    cmds.push(DisplayCommand::AlphaGlyphBlit {
++                                        dst_x: x,
++                                        dst_y: y,
++                                        dst_w: w,
++                                        dst_h: h,
++                                        src_w: sw,
++                                        src_h: sh,
++                                        color_bgra: premul_to_straight_bgra(color),
++                                        is_alpha_mask: true,
++                                        pixels,
++                                    });
++                                } else {
++                                    let tint = if color_mode == 3 {
++                                        let a = color[3];
++                                        pack_premul_bgra([a, a, a, a])
++                                    } else {
++                                        pack_premul_bgra(color)
++                                    };
++                                    cmds.push(DisplayCommand::TexturedRect {
++                                        dst_x: x,
++                                        dst_y: y,
++                                        dst_w: w,
++                                        dst_h: h,
++                                        src_w: sw,
++                                        src_h: sh,
++                                        flip_x: false,
++                                        flip_y: false,
++                                        tint_bgra: tint,
++                                        premultiplied: true,
++                                        blend: self.blend_enabled && self.current_blend_mode != 0,
++                                        pixels,
++                                    });
++                                }
++                            }
++                        }
++                    }
++                }
++                "brush_opacity" => {
++                    let opacity = ((phi1[1] as f32) / 65536.0).clamp(0.0, 1.0);
++                    let tint = pack_premul_bgra([opacity, opacity, opacity, opacity]);
++                    if let (Some(gc), Some(tex)) = (gpu_cache, color0) {
++                        if let Some(uv) = fetch_uv(phi1[0], 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)) {
++                            let quad_extra = fetch_uv(phi1[0] + 2, 1)
++                                .and_then(|u| gc.fetch_vec4_f32(u.0, u.1))
++                                .zip(fetch_uv(phi1[0] + 3, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                .zip(fetch_uv(phi1[0] + 4, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                .zip(fetch_uv(phi1[0] + 5, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                .map(|(((tl, tr), bl), br)| (tl, tr, bl, br));
++                            let uv_local = crop_uv_to_rect_quad(uv, local_rect, prim_local, quad_extra);
++                            let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                            if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
++                                uv_cropped[0].round() as i32,
++                                uv_cropped[1].round() as i32,
++                                uv_cropped[2].round() as i32,
++                                uv_cropped[3].round() as i32,
++                                self.bound_swizzles[0] == 1,
++                            ) {
++                                cmds.push(DisplayCommand::TexturedRect {
++                                    dst_x: x,
++                                    dst_y: y,
++                                    dst_w: w,
++                                    dst_h: h,
++                                    src_w: sw,
++                                    src_h: sh,
++                                    flip_x: false,
++                                    flip_y: false,
++                                    tint_bgra: tint,
++                                    premultiplied: true,
++                                    blend: true,
++                                    pixels,
++                                });
++                                continue;
++                            }
++                        }
++                    }
++                }
++                "brush_blend" | "brush_mix_blend" => {
++                    let res_addr = phi1[0];
++                    if let (Some(gc), Some(tex)) = (gpu_cache, color0) {
++                        if let Some(uv) = fetch_uv(res_addr, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)) {
++                            let quad_extra = fetch_uv(res_addr + 2, 1)
++                                .and_then(|u| gc.fetch_vec4_f32(u.0, u.1))
++                                .zip(fetch_uv(res_addr + 3, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                .zip(fetch_uv(res_addr + 4, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                .zip(fetch_uv(res_addr + 5, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)))
++                                .map(|(((tl, tr), bl), br)| (tl, tr, bl, br));
++                            let uv_local = crop_uv_to_rect_quad(uv, local_rect, prim_local, quad_extra);
++                            let uv_cropped = crop_uv_to_rect(uv_local, drect_unclamped, drect);
++                            if let Some((sw, sh, pixels)) = tex.extract_sub_rect_edge_clamped_bgra8_swizzled(
++                                uv_cropped[0].round() as i32,
++                                uv_cropped[1].round() as i32,
++                                uv_cropped[2].round() as i32,
++                                uv_cropped[3].round() as i32,
++                                self.bound_swizzles[0] == 1,
++                            ) {
++                                cmds.push(DisplayCommand::TexturedRect {
++                                    dst_x: x,
++                                    dst_y: y,
++                                    dst_w: w,
++                                    dst_h: h,
++                                    src_w: sw,
++                                    src_h: sh,
++                                    flip_x: false,
++                                    flip_y: false,
++                                    tint_bgra: 0xFFFF_FFFF,
++                                    premultiplied: true,
++                                    blend: true,
++                                    pixels,
++                                });
++                            }
++                        }
++                    }
++                }
++                "brush_linear_gradient" => {
++                    let mut start_bgra = bgra8(220, 224, 232, 255);
++                    let mut end_bgra = bgra8(190, 198, 210, 255);
++                    let mut vertical = true;
++                    if let Some(gc) = gpu_cache {
++                        if let Some(se) = fetch_uv(specific_addr, 1).and_then(|u| gc.fetch_vec4_f32(u.0, u.1)) {
++                            vertical = (se[3] - se[1]).abs() >= (se[2] - se[0]).abs();
++                        }
++                    }
++                    let grad_src = self.loom.texture(self.bound_textures[10]).or(gpu_cache);
++                    if let Some(gs) = grad_src {
++                        if let Some(stops0) = fetch_uv(phi1[0], 1).and_then(|u| gs.fetch_vec4_f32(u.0, u.1)) {
++                            start_bgra = premul_to_straight_bgra(stops0);
++                        }
++                        if let Some(stops1) = fetch_uv(phi1[0] + 1, 1).and_then(|u| gs.fetch_vec4_f32(u.0, u.1)) {
++                            end_bgra = premul_to_straight_bgra(stops1);
++                        }
++                    }
++                    cmds.push(DisplayCommand::LinearGradient {
++                        x,
++                        y,
++                        w,
++                        h,
++                        start_bgra,
++                        end_bgra,
++                        vertical,
++                    });
++                }
++                _ => {}
++            }
++        }
++        Some(cmds)
++    }
++
++    pub fn enable_depth(&self, _depth_fn: DepthFunction) {}
++    pub fn disable_depth(&self) {}
++    pub fn enable_depth_write(&self) {}
++    pub fn disable_depth_write(&self) {}
++    pub fn disable_stencil(&self) {}
++
++    pub fn set_scissor_rect(&mut self, rect: FramebufferIntRect) {
++        self.active_scissor = Some(rect);
++    }
++
++    pub fn enable_scissor(&self) {}
++    pub fn disable_scissor(&mut self) {
++        self.active_scissor = None;
++    }
++
++    pub fn enable_color_write(&self) {}
++    pub fn disable_color_write(&self) {}
++    pub fn set_blend(&mut self, enable: bool) {
++        self.blend_enabled = enable;
++        if !enable {
++            self.current_blend_mode = 0;
++            self.loom.set_blend_state(LoomBlendState::Opaque);
++        } else if self.current_blend_mode == 0 {
++            self.current_blend_mode = 1;
++            self.loom.set_blend_state(LoomBlendState::PremultipliedAlpha);
++        }
++    }
++    pub fn set_blend_mode_alpha(&mut self) {
++        self.current_blend_mode = 2;
++        self.loom.set_blend_state(LoomBlendState::Alpha);
++    }
++    pub fn set_blend_mode_premultiplied_alpha(&mut self) {
++        self.current_blend_mode = 1;
++        self.loom.set_blend_state(LoomBlendState::PremultipliedAlpha);
++    }
++    pub fn set_blend_mode_premultiplied_dest_out(&mut self) {
++        self.current_blend_mode = 14;
++        self.loom.set_blend_state(LoomBlendState::Alpha);
++    }
++    pub fn set_blend_mode_multiply(&mut self) {
++        self.current_blend_mode = 4;
++        self.loom.set_blend_state(LoomBlendState::Mix(LoomMixBlend::Multiply));
++    }
++    pub fn set_blend_mode_subpixel_dual_source(&mut self) {
++        self.current_blend_mode = 3;
++        self.loom.set_blend_state(LoomBlendState::SubpixelDualSource);
++    }
++    pub fn set_blend_mode_multiply_dual_source(&mut self) {
++        self.current_blend_mode = 4;
++        self.loom.set_blend_state(LoomBlendState::Mix(LoomMixBlend::Multiply));
++    }
++    pub fn set_blend_mode_screen(&mut self) {
++        self.current_blend_mode = 5;
++        self.loom.set_blend_state(LoomBlendState::Mix(LoomMixBlend::Screen));
++    }
++    pub fn set_blend_mode_plus_lighter(&mut self) {
++        self.current_blend_mode = 6;
++        self.loom.set_blend_state(LoomBlendState::Mix(LoomMixBlend::Lighten));
++    }
++    pub fn set_blend_mode_exclusion(&mut self) {
++        self.current_blend_mode = 7;
++        self.loom.set_blend_state(LoomBlendState::Mix(LoomMixBlend::Exclusion));
++    }
++    pub fn set_blend_mode_show_overdraw(&mut self) {
++        self.current_blend_mode = 1;
++        self.loom.set_blend_state(LoomBlendState::PremultipliedAlpha);
++    }
++    pub fn set_blend_mode_advanced(&mut self, mode: MixBlendMode) {
++        let (code, m) = match mode {
++            MixBlendMode::Multiply => (4, LoomMixBlend::Multiply),
++            MixBlendMode::Screen => (5, LoomMixBlend::Screen),
++            MixBlendMode::Overlay => (8, LoomMixBlend::Overlay),
++            MixBlendMode::Darken => (9, LoomMixBlend::Darken),
++            MixBlendMode::Lighten => (6, LoomMixBlend::Lighten),
++            MixBlendMode::Difference => (10, LoomMixBlend::Difference),
++            MixBlendMode::Exclusion => (7, LoomMixBlend::Exclusion),
++            _ => (4, LoomMixBlend::Multiply),
++        };
++        self.current_blend_mode = code;
++        self.loom.set_blend_state(LoomBlendState::Mix(m));
++    }
++
++    pub fn echo_driver_messages(&self) {}
++
++    pub fn report_memory(&self, _ops: &MallocSizeOfOps, _swgl: *mut c_void) -> MemoryReport {
++        MemoryReport::default()
++    }
++
++    pub fn depth_targets_memory(&self) -> usize {
++        0
++    }
++}
++
++pub struct UploadPBOPool {
++    buffers: Vec<PBO>,
++}
++
++impl UploadPBOPool {
++    pub fn new(_device: &mut Device, _default_size: usize) -> Self {
++        Self {
++            buffers: Vec::new(),
++        }
++    }
++
++    pub fn begin_frame(&mut self, _device: &mut Device) {}
++    pub fn end_frame(&mut self, _device: &mut Device) {}
++    pub fn on_memory_pressure(&mut self, _device: &mut Device) {
++        self.buffers.clear();
++    }
++    pub fn report_memory(&self) -> MemoryReport {
++        MemoryReport::default()
++    }
++    pub fn deinit(&mut self, _device: &mut Device) {
++        self.buffers.clear();
++    }
++}
++
++#[derive(Debug)]
++pub struct UploadStagingBuffer<'a> {
++    data: Vec<u8>,
++    stride: usize,
++    _marker: PhantomData<&'a ()>,
++}
++
++impl<'a> UploadStagingBuffer<'a> {
++    pub fn get_stride(&self) -> usize {
++        self.stride
++    }
++
++    pub fn get_mapping(&mut self) -> &mut [mem::MaybeUninit<u8>] {
++        unsafe {
++            slice::from_raw_parts_mut(
++                self.data.as_mut_ptr() as *mut mem::MaybeUninit<u8>,
++                self.data.len(),
++            )
++        }
++    }
++}
++
++pub struct TextureUploader<'a> {
++    buffers: Vec<()>,
++    pub pbo_pool: &'a mut UploadPBOPool,
++}
++
++impl<'a> TextureUploader<'a> {
++    pub fn stage(
++        &mut self,
++        device: &mut Device,
++        format: ImageFormat,
++        size: DeviceIntSize,
++    ) -> Result<UploadStagingBuffer<'a>, String> {
++        let (len, stride) = device.required_upload_size_and_stride(size, format);
++        Ok(UploadStagingBuffer {
++            data: vec![0u8; len],
++            stride,
++            _marker: PhantomData,
++        })
++    }
++
++    pub fn upload_staged(
++        &mut self,
++        device: &mut Device,
++        texture: &'a Texture,
++        rect: DeviceIntRect,
++        format_override: Option<ImageFormat>,
++        staging_buffer: UploadStagingBuffer<'a>,
++    ) -> usize {
++        let eff_fmt = format_override.unwrap_or(texture.format);
++        let bpp = eff_fmt.bytes_per_pixel() as usize;
++        let rx = rect.min.x.max(0) as u32;
++        let ry = rect.min.y.max(0) as u32;
++        let rw = rect.width().max(0) as u32;
++        let rh = rect.height().max(0) as u32;
++        if rw > 0 && rh > 0 {
++            if let Some(tex) = device.loom.texture_mut(texture.loom_tex_id) {
++                if bpp == 1 {
++                    tex.upload_r8_sub_rect(
++                        rx,
++                        ry,
++                        rw,
++                        rh,
++                        staging_buffer.stride.max(rw as usize) as u32,
++                        &staging_buffer.data,
++                    );
++                } else if bpp == 4 || bpp == 16 {
++                    let data_u32 = unsafe {
++                        slice::from_raw_parts(
++                            staging_buffer.data.as_ptr() as *const u32,
++                            staging_buffer.data.len() / 4,
++                        )
++                    };
++                    let stride_texels = (staging_buffer.stride / bpp).max(rw as usize) as u32;
++                    if eff_fmt == ImageFormat::RGBA8 {
++                        tex.upload_rgba8_as_bgra8_sub_rect(rx, ry, rw, rh, stride_texels, data_u32);
++                    } else {
++                        tex.upload_sub_rect(rx, ry, rw, rh, stride_texels, data_u32);
++                    }
++                }
++            }
++        }
++        staging_buffer.data.len()
++    }
++
++    pub fn upload<T>(
++        &mut self,
++        device: &mut Device,
++        texture: &'a Texture,
++        rect: DeviceIntRect,
++        stride: Option<i32>,
++        format_override: Option<ImageFormat>,
++        data: *const T,
++        len: usize,
++    ) -> usize {
++        let eff_fmt = format_override.unwrap_or(texture.format);
++        let bpp = eff_fmt.bytes_per_pixel() as usize;
++        let rx = rect.min.x.max(0) as u32;
++        let ry = rect.min.y.max(0) as u32;
++        let rw = rect.width().max(0) as u32;
++        let rh = rect.height().max(0) as u32;
++        if rw == 0 || rh == 0 || data.is_null() || len == 0 {
++            return 0;
++        }
++        let byte_len = len * mem::size_of::<T>();
++        if let Some(tex) = device.loom.texture_mut(texture.loom_tex_id) {
++            if bpp == 1 {
++                let src_bytes = unsafe { slice::from_raw_parts(data as *const u8, byte_len) };
++                let src_stride = stride.map(|s| (s as usize).max(rw as usize)).unwrap_or(rw as usize);
++                tex.upload_r8_sub_rect(rx, ry, rw, rh, src_stride as u32, src_bytes);
++            } else if bpp == 4 || bpp == 16 {
++                let src_stride_texels = stride
++                    .map(|s| (s as usize / bpp).max(rw as usize))
++                    .unwrap_or(rw as usize);
++                let src_u32 = unsafe { slice::from_raw_parts(data as *const u32, byte_len / 4) };
++                if eff_fmt == ImageFormat::RGBA8 {
++                    tex.upload_rgba8_as_bgra8_sub_rect(
++                        rx,
++                        ry,
++                        rw,
++                        rh,
++                        src_stride_texels as u32,
++                        src_u32,
++                    );
++                } else {
++                    tex.upload_sub_rect(rx, ry, rw, rh, src_stride_texels as u32, src_u32);
++                }
++            }
++        }
++        (rw as usize) * (rh as usize) * bpp
++    }
++
++    pub fn flush(&mut self, _device: &mut Device) {
++        self.buffers.clear();
++    }
++}
++
++pub fn get_shader_source_for_debug(name: &str) -> Cow<'static, str> {
++    let _ = WrBuildShaderKind::Vertex;
++    get_unoptimized_shader_source(name, None)
++}
+diff --git a/gfx/wr/webrender/src/device/mod.rs b/gfx/wr/webrender/src/device/mod.rs
+index 21684dea3e..a810fc7e5c 100644
+--- a/gfx/wr/webrender/src/device/mod.rs
++++ b/gfx/wr/webrender/src/device/mod.rs
+@@ -2,8 +2,14 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++#[cfg(any(feature = "dinoforge_loom", target_os = "dinoforge"))]
++mod loom_device;
++#[cfg(not(any(feature = "dinoforge_loom", target_os = "dinoforge")))]
+ mod gl;
+ pub mod query_gl;
+ 
++#[cfg(any(feature = "dinoforge_loom", target_os = "dinoforge"))]
++pub use self::loom_device::*;
++#[cfg(not(any(feature = "dinoforge_loom", target_os = "dinoforge")))]
+ pub use self::gl::*;
+ pub use self::query_gl as query;
+diff --git a/widget/dinoforge/CompositorWidgetDinoforge.cpp b/widget/dinoforge/CompositorWidgetDinoforge.cpp
+index f021e451ef..e601ae1b90 100644
+--- a/widget/dinoforge/CompositorWidgetDinoforge.cpp
++++ b/widget/dinoforge/CompositorWidgetDinoforge.cpp
+@@ -366,6 +366,21 @@ bool WebRenderLoomSurface::PushQuad(int32_t x, int32_t y, uint32_t w, uint32_t h
+     return PushSolid(x, y, w, h, color_bgra);
+ }
+ 
++bool WebRenderLoomSurface::PushCompositeDamage(int32_t x, int32_t y, uint32_t w, uint32_t h) noexcept {
++    if (!mInFrame || !mPixels || w == 0u || h == 0u) return false;
++#ifdef DF_LINK_WEBRENDER_LOOM
++    if (mLoomDevice) {
++        return wr_loom_push_composite_damage(mLoomDevice, x, y, w, h) == 0;
++    }
++#endif
++    const uint32_t cx0 = static_cast<uint32_t>(std::max<int32_t>(0, x));
++    const uint32_t cy0 = static_cast<uint32_t>(std::max<int32_t>(0, y));
++    if (cx0 < mDesc.width && cy0 < mDesc.height) {
++        MarkDamage(cx0, cy0, std::min(w, mDesc.width - cx0), std::min(h, mDesc.height - cy0));
++    }
++    return true;
++}
++
+ bool WebRenderLoomSurface::EndFrame() noexcept {
+     if (!mInFrame || !mAttached || !mPixels) return false;
+     mInFrame = false;
+diff --git a/widget/dinoforge/CompositorWidgetDinoforge.h b/widget/dinoforge/CompositorWidgetDinoforge.h
+index 1c73d1482d..e374dd4208 100644
+--- a/widget/dinoforge/CompositorWidgetDinoforge.h
++++ b/widget/dinoforge/CompositorWidgetDinoforge.h
+@@ -195,7 +195,9 @@ public:
+     bool PushOpacity(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t opacity_255, uint32_t color_bgra) noexcept;
+     bool PushTextRun(int32_t x, int32_t y, uint32_t scale, uint32_t color_bgra, const char* utf8, uint32_t len) noexcept;
+     bool PushQuad(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t color_bgra, bool aa_edge) noexcept;
++    bool PushCompositeDamage(int32_t x, int32_t y, uint32_t w, uint32_t h) noexcept;
+     bool EndFrame() noexcept;
++    bool IsInFrame() const noexcept { return mInFrame; }
+ 
+     /// Single-pass convenience helpers (Begin -> Push -> End).
+     bool DispatchLoomClearPass(uint32_t bgra) noexcept;

@@ -1,0 +1,165 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -lt 2 ]; then
+  echo "usage: _dinoforge-cc-driver <aarch64|x86_64> <cc|cxx> [args...]" >&2
+  exit 2
+fi
+
+ARCH="$1"
+MODE="$2"
+shift 2
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../../.." && pwd)"
+SYSROOT="$REPO_ROOT/runtime/sdk/sysroot/$ARCH"
+
+if [ -x "/opt/homebrew/opt/llvm@21/bin/clang" ]; then
+  LLVM_BIN="/opt/homebrew/opt/llvm@21/bin"
+elif [ -x "/opt/homebrew/opt/llvm/bin/clang" ]; then
+  LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+else
+  LLVM_BIN="$(dirname -- "$(command -v clang)")"
+fi
+
+if [ "$MODE" = "cxx" ]; then
+  COMPILER="$LLVM_BIN/clang++"
+else
+  COMPILER="$LLVM_BIN/clang"
+fi
+
+CLANG_RES="$("$COMPILER" -print-resource-dir)"
+
+IS_COMPILE_ONLY=0
+IS_SHARED=0
+IS_RELOC=0
+IS_ASM_OR_C=0
+HAS_LTO=0
+
+for arg in "$@"; do
+  case "$arg" in
+    -c|-E|-S|-M|-MM|-MD|-MMD|--version|-v|-dumpmachine|-dumpversion|-print-*)
+      IS_COMPILE_ONLY=1
+      ;;
+    -shared)
+      IS_SHARED=1
+      ;;
+    -r)
+      IS_RELOC=1
+      ;;
+    -flto|-flto=*)
+      HAS_LTO=1
+      ;;
+    *.c|*.s|*.S)
+      IS_ASM_OR_C=1
+      ;;
+  esac
+done
+
+# Inspect previous arg for `-x c` / `-x assembler`
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-x" ]; then
+    case "$arg" in
+      c|c-header|assembler|assembler-with-cpp)
+        IS_ASM_OR_C=1
+        ;;
+    esac
+  fi
+  prev="$arg"
+done
+
+set -- \
+  "--target=${ARCH}-unknown-linux-musl" \
+  -U__linux__ -U__linux -Ulinux \
+  -D__dinoforge__ -D__DINOFORGE_OS__ \
+  -fPIC \
+  "$@"
+
+if [ "$IS_COMPILE_ONLY" -eq 1 ]; then
+  if [ "$MODE" = "cxx" ] && [ "$IS_ASM_OR_C" -eq 0 ]; then
+    exec "$COMPILER" \
+      -nostdinc -nostdinc++ \
+      -isystem "$SYSROOT/include/c++/v1" \
+      -isystem "$CLANG_RES/include" \
+      -isystem "$SYSROOT/include" \
+      "$@"
+  else
+    exec "$COMPILER" \
+      -nostdinc \
+      -isystem "$CLANG_RES/include" \
+      -isystem "$SYSROOT/include" \
+      "$@"
+  fi
+fi
+
+# Preprocess + compile + link, or link-only invocation.
+if [ "$IS_RELOC" -eq 1 ]; then
+  exec "$COMPILER" "$@"
+fi
+
+INC_ARGS=""
+# Always include sysroot headers if compiling sources directly to a binary (e.g. configure conftest).
+if [ "$MODE" = "cxx" ] && [ "$IS_ASM_OR_C" -eq 0 ]; then
+  set -- \
+    -nostdinc -nostdinc++ \
+    -isystem "$SYSROOT/include/c++/v1" \
+    -isystem "$CLANG_RES/include" \
+    -isystem "$SYSROOT/include" \
+    "$@"
+else
+  set -- \
+    -nostdinc \
+    -isystem "$CLANG_RES/include" \
+    -isystem "$SYSROOT/include" \
+    "$@"
+fi
+
+if [ "$IS_SHARED" -eq 1 ]; then
+  exec "$COMPILER" \
+    --sysroot="$SYSROOT" \
+    -nostdlib \
+    -fuse-ld=lld \
+    -Wl,--hash-style=gnu \
+    -Wl,--pack-dyn-relocs=relr \
+    -Wl,-z,relro \
+    -Wl,-z,now \
+    -Wl,-z,noexecstack \
+    -Wl,-z,max-page-size=4096 \
+    -Wl,-rpath,/lib \
+    -L"$SYSROOT/lib" \
+    "$SYSROOT/lib/crti.o" \
+    "$SYSROOT/lib/crtbeginS.o" \
+    "$@" \
+    -lc++ -lc++abi -lunwind \
+    "$SYSROOT/lib/libc.so" \
+    "$SYSROOT/lib/ld-dino.so" \
+    "$SYSROOT/lib/libclang_rt.builtins.a" \
+    "$SYSROOT/lib/crtendS.o" \
+    "$SYSROOT/lib/crtn.o"
+else
+  exec "$COMPILER" \
+    --sysroot="$SYSROOT" \
+    -nostdlib \
+    -pie \
+    -fuse-ld=lld \
+    -Wl,--dynamic-linker=/lib/ld-dino.so \
+    -Wl,--hash-style=gnu \
+    -Wl,--pack-dyn-relocs=relr \
+    -Wl,-z,relro \
+    -Wl,-z,now \
+    -Wl,-z,noexecstack \
+    -Wl,-z,max-page-size=4096 \
+    -Wl,-rpath,/lib \
+    -L"$SYSROOT/lib" \
+    "$SYSROOT/lib/crti.o" \
+    "$SYSROOT/lib/crtbeginS.o" \
+    "$SYSROOT/lib/Scrt1.o" \
+    "$@" \
+    -lc++ -lc++abi -lunwind \
+    "$SYSROOT/lib/libc.so" \
+    "$SYSROOT/lib/ld-dino.so" \
+    "$SYSROOT/lib/libclang_rt.builtins.a" \
+    "$SYSROOT/lib/crtendS.o" \
+    "$SYSROOT/lib/crtn.o"
+fi

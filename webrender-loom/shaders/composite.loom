@@ -1,0 +1,31 @@
+// WebRender composite shader in DinoForgeOS Loom IR syntax.
+// Composites picture cache surfaces onto the DfWindowHandle swapchain with clipping & opacity.
+module webrender.composite;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_composite(
+    dst: global *mut u32,
+    dst_stride: u32,
+    src: global *const u32,
+    src_stride: u32,
+    tile_x: u32,
+    tile_y: u32,
+    tile_w: u32,
+    tile_h: u32,
+    opacity_255: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < tile_w && ly < tile_h {
+        let s = src[ly * src_stride + lx];
+        let idx = (tile_y + ly) * dst_stride + (tile_x + lx);
+        let d = dst[idx];
+        let sa = (((s >> 24) & 255) * opacity_255) / 255;
+        let inv_a = 255 - sa;
+        let b = (((s & 255) * sa) + ((d & 255) * inv_a)) / 255;
+        let g = ((((s >> 8) & 255) * sa) + (((d >> 8) & 255) * inv_a)) / 255;
+        let r = ((((s >> 16) & 255) * sa) + (((d >> 16) & 255) * inv_a)) / 255;
+        let a = sa + ((((d >> 24) & 255) * inv_a) / 255);
+        dst[idx] = b | (g << 8) | (r << 16) | (a << 24);
+    }
+}

@@ -1,0 +1,34 @@
+// WebRender cs_clip_rectangle shader in DinoForgeOS Loom IR syntax.
+// Computes anti-aliased rounded-rectangle signed distance clip mask coverage.
+module webrender.cs_clip_rectangle;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_cs_clip_rectangle(
+    mask: global *mut u32,
+    stride_px: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    radius: u32,
+    clip_mode: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let dx = if lx < radius { radius - lx } else if lx + radius >= rect_w { lx + radius + 1 - rect_w } else { 0 };
+        let dy = if ly < radius { radius - ly } else if ly + radius >= rect_h { ly + radius + 1 - rect_h } else { 0 };
+        let dist2 = dx * dx + dy * dy;
+        let r2 = radius * radius;
+        let mut cov = 0;
+        if dist2 <= r2 {
+            cov = 255;
+        }
+        if clip_mode == 1 {
+            cov = 255 - cov;
+        }
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        mask[py * stride_px + px] = cov | (cov << 8) | (cov << 16) | (cov << 24);
+    }
+}

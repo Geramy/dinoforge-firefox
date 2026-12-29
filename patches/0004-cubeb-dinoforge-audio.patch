@@ -1,31 +1,79 @@
 From: DinoForgeOS Project <dev@dinoforge.os>
-Subject: [PATCH 4/4] media/libcubeb: wire native DinoForgeOS audio-universal backend
+Subject: [PATCH 4/6] media/libcubeb: wire native DinoForgeOS audio-universal backend
 
-Compiles `cubeb_dinoforge.cpp` as Firefox's native audio output backend on
-DinoForgeOS (`CONFIG["OS_TARGET"] == "DinoForge"`), replacing PulseAudio/ALSA.
+Compiles `cubeb_dinoforge/cubeb_dinoforge.cpp` and registers `dinoforge_init`
+in `media/libcubeb/src/cubeb.c` when `CONFIG["OS_TARGET"] == "DinoForge"`,
+replacing PulseAudio/ALSA with DinoForgeOS `audio-universal` PCM rings.
 
 ---
- media/libcubeb/src/moz.build | 9 +++++++++
- 1 file changed, 9 insertions(+)
+ media/libcubeb/src/cubeb.c   | 15 +++++++++++++++
+ media/libcubeb/src/moz.build | 11 +++++++++++
+ 2 files changed, 26 insertions(+)
 
-diff --git a/media/libcubeb/src/moz.build b/media/libcubeb/src/moz.build
+diff --git a/media/libcubeb/src/cubeb.c b/media/libcubeb/src/cubeb.c
 index 111111111111..222222222222 100644
+--- a/media/libcubeb/src/cubeb.c
++++ b/media/libcubeb/src/cubeb.c
+@@ -86,6 +86,10 @@ audiotrack_init(cubeb ** context, char const * context_name);
+ #if defined(USE_KAI)
+ int
+ kai_init(cubeb ** context, char const * context_name);
++#endif
++#if defined(USE_DINOFORGE_AUDIO)
++int
++dinoforge_init(cubeb ** context, char const * context_name);
+ #endif
+ 
+ static int
+@@ -208,6 +212,10 @@ cubeb_init(cubeb ** context, char const * context_name,
+     } else if (!strcmp(backend_name, "kai")) {
+ #if defined(USE_KAI)
+       init_oneshot = kai_init;
++#endif
++    } else if (!strcmp(backend_name, "dinoforge")) {
++#if defined(USE_DINOFORGE_AUDIO)
++      init_oneshot = dinoforge_init;
+ #endif
+     } else {
+       /* Already set */
+@@ -264,6 +272,9 @@ cubeb_init(cubeb ** context, char const * context_name,
+ #if defined(USE_KAI)
+     kai_init,
+ #endif
++#if defined(USE_DINOFORGE_AUDIO)
++    dinoforge_init,
++#endif
+   };
+   int i;
+ 
+diff --git a/media/libcubeb/src/moz.build b/media/libcubeb/src/moz.build
+index 333333333333..444444444444 100644
 --- a/media/libcubeb/src/moz.build
 +++ b/media/libcubeb/src/moz.build
-@@ -72,6 +72,15 @@ if CONFIG["OS_TARGET"] == "Android":
+@@ -34,6 +34,7 @@ if (
+     or CONFIG["MOZ_OPENSL"]
+     or CONFIG["MOZ_AUDIOUNIT_RUST"]
+     or CONFIG["MOZ_WASAPI"]
++    or CONFIG["OS_TARGET"] == "DinoForge"
+ ):
      SOURCES += [
-         "cubeb_opensl.c",
-     ]
-+
-+if CONFIG["OS_TARGET"] == "DinoForge":
-+    SOURCES += [
-+        "cubeb_dinoforge/cubeb_dinoforge.cpp",
-+    ]
-+    DEFINES["USE_DINOFORGE_AUDIO"] = True
-+    LOCAL_INCLUDES += [
-+        "cubeb_dinoforge",
-+    ]
+         'cubeb_resampler.cpp',
+@@ -95,6 +96,16 @@ if CONFIG['MOZ_OPENSL']:
+     SOURCES += ['cubeb_opensl.cpp']
+     DEFINES['USE_OPENSL'] = True
  
- FINAL_LIBRARY = "gkmedias"
++if CONFIG['OS_TARGET'] == 'DinoForge':
++    SOURCES += [
++        'cubeb_dinoforge/cubeb_dinoforge.cpp',
++    ]
++    DEFINES['USE_DINOFORGE_AUDIO'] = True
++    LOCAL_INCLUDES += [
++        'cubeb_dinoforge',
++    ]
++    CXXFLAGS += ['-std=c++20']
++
+ FINAL_LIBRARY = 'xul'
+ 
+ if CONFIG['MOZ_ALSA']:
 -- 
 2.47.0

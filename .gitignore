@@ -1,7 +1,13 @@
 target/
 webrender-loom/target/
+webrender-loom/Cargo.lock
+out/
+spidermonkey/out/
+**/__pycache__/
+*.pyc
 *.o
 *.a
 *.so
 *.dylib
 .DS_Store
+

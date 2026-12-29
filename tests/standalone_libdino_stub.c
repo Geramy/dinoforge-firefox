@@ -127,10 +127,19 @@ int df_window_create_handle(uint32_t w, uint32_t h, uint32_t layer_id, uint32_t 
     g_win.h.window_id = 1; g_win.h.layer_id = layer_id; g_win.h.surface_vmo = 1;
     g_win.h.event_channel = 2; g_win.h.present_channel = 3;
     g_win.h.width = w; g_win.h.height = h; g_win.h.stride_pixels = w;
-    g_win.h.scale_milli = 1000; g_win.h.flags = DF_WIN_FLAG_BGR8; g_win.h.form_factor = ff;
+    g_win.h.scale_milli = (ff == 2u) ? 2000u : ((ff == 1u) ? 1500u : 1000u);
+    g_win.h.flags = DF_WIN_FLAG_BGR8 | 4u; g_win.h.form_factor = ff;
     g_win.pixels = (uint32_t*)calloc((size_t)w * h, sizeof(uint32_t));
     *out = g_win.h;
     return g_win.pixels ? 0 : -1;
+}
+int df_window_open(const char* title, uint32_t w, uint32_t h, uint32_t ff, DfWindowHandle* out) {
+    (void)title;
+    return df_window_create_handle(w, h, 2u, ff, out);
+}
+int df_window_set_title(const DfWindowHandle* h, const char* title) {
+    (void)title;
+    return (h && g_win.in_use && h->window_id == g_win.h.window_id) ? 0 : -9;
 }
 uint32_t* df_window_map_pixels(const DfWindowHandle* h) { (void)h; return g_win.pixels; }
 int df_window_unmap_pixels(const DfWindowHandle* h, uint32_t* px) { (void)h; (void)px; return 0; }

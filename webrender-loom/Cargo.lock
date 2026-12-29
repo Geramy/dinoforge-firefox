@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "runtime-loom-compiler"
+version = "0.1.0"
+
+[[package]]
 name = "webrender-loom"
 version = "0.1.0"
+dependencies = [
+ "runtime-loom-compiler",
+]

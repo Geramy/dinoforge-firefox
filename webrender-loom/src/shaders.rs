@@ -1,21 +1,23 @@
 //! Embedded WebRender `.loom` shader registry and multi-ISA `.lbin` compiler bridge.
 //!
-//! Supports compiling all 5 WebRender shaders (`brush_solid`, `brush_image`,
-//! `brush_linear_gradient`, `cs_blur`, `composite_tile`) into verified `LBIN` binaries for:
-//! - AMD RDNA 3.5 (`gfx1151`)
+//! Compiles all 14 WebRender shaders (`brush_solid`, `brush_image`, `brush_linear_gradient`,
+//! `brush_blend`, `brush_mix_blend`, `brush_opacity`, `cs_blur`, `cs_clip_rectangle`,
+//! `cs_clip_box_shadow`, `cs_scale`, `ps_text_run`, `ps_quad`, `composite`, `composite_tile`)
+//! through `runtime-loom-compiler` (`loomc`) into verified `LBIN` binaries wrapping `LOOM` v1
+//! code objects for:
+//! - AMD RDNA 3.5 / RDNA 4 (`gfx1151`, `gfx1201`)
 //! - Apple M5 Max AGX (`apple-m5-max-gpu`)
 //! - Qualcomm Adreno 810 (`adreno_810`) & Adreno 830 (`adreno_830`)
 //! - NVIDIA Tegra X1 Maxwell `sm_53` (`gm20b`)
 //! - Portable CPU Tile Fallback (`cpu-tile`)
-//!
-//! When built with `--features with-loom-compiler`, GPU targets invoke
-//! `runtime_loom_compiler::compile_loom_source()` directly and verify the embedded
-//! `LOOM` v1 code object header and Castagnoli CRC32C.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use runtime_loom_compiler::{
+    LoomCodeObjectHeader, compile_loom_source, crc32c_sw, parse_loom_source,
+};
 
 pub const LBIN_MAGIC: [u8; 4] = *b"LBIN";
 pub const LBIN_VERSION: u32 = 1;
@@ -29,8 +31,19 @@ pub const SHADER_BRUSH_SOLID_SRC: &str = include_str!("../shaders/brush_solid.lo
 pub const SHADER_BRUSH_IMAGE_SRC: &str = include_str!("../shaders/brush_image.loom");
 pub const SHADER_BRUSH_LINEAR_GRADIENT_SRC: &str =
     include_str!("../shaders/brush_linear_gradient.loom");
+pub const SHADER_BRUSH_BLEND_SRC: &str = include_str!("../shaders/brush_blend.loom");
+pub const SHADER_BRUSH_MIX_BLEND_SRC: &str = include_str!("../shaders/brush_mix_blend.loom");
+pub const SHADER_BRUSH_OPACITY_SRC: &str = include_str!("../shaders/brush_opacity.loom");
 pub const SHADER_CS_BLUR_SRC: &str = include_str!("../shaders/cs_blur.loom");
+pub const SHADER_CS_CLIP_RECTANGLE_SRC: &str = include_str!("../shaders/cs_clip_rectangle.loom");
+pub const SHADER_CS_CLIP_BOX_SHADOW_SRC: &str = include_str!("../shaders/cs_clip_box_shadow.loom");
+pub const SHADER_CS_SCALE_SRC: &str = include_str!("../shaders/cs_scale.loom");
+pub const SHADER_PS_TEXT_RUN_SRC: &str = include_str!("../shaders/ps_text_run.loom");
+pub const SHADER_PS_QUAD_SRC: &str = include_str!("../shaders/ps_quad.loom");
+pub const SHADER_COMPOSITE_SRC: &str = include_str!("../shaders/composite.loom");
 pub const SHADER_COMPOSITE_TILE_SRC: &str = include_str!("../shaders/composite_tile.loom");
+
+pub const SHADER_COUNT: usize = 14;
 
 /// Supported GPU/CPU execution targets for WebRender-on-Loom.
 #[repr(u32)]
@@ -42,11 +55,13 @@ pub enum LoomTargetIsa {
     QcomAdreno810 = 3,
     QcomAdreno830 = 4,
     NvidiaMaxwellGm20b = 5,
+    AmdRdna4 = 6,
 }
 
 impl LoomTargetIsa {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::AmdRdna35,
+        Self::AmdRdna4,
         Self::AppleM5Agx,
         Self::QcomAdreno810,
         Self::QcomAdreno830,
@@ -54,8 +69,9 @@ impl LoomTargetIsa {
         Self::CpuTileFallback,
     ];
 
-    pub const ALL_GPU: [Self; 5] = [
+    pub const ALL_GPU: [Self; 6] = [
         Self::AmdRdna35,
+        Self::AmdRdna4,
         Self::AppleM5Agx,
         Self::QcomAdreno810,
         Self::QcomAdreno830,
@@ -70,6 +86,21 @@ impl LoomTargetIsa {
             3 => Some(Self::QcomAdreno810),
             4 => Some(Self::QcomAdreno830),
             5 => Some(Self::NvidiaMaxwellGm20b),
+            6 => Some(Self::AmdRdna4),
+            _ => None,
+        }
+    }
+
+    /// Parses canonical ISA strings or short family names (`rdna`, `apple_agx`, `adreno_810`, `maxwell_gm20b`, etc.).
+    pub fn from_isa_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cpu-tile" | "cpu" | "loom-cpu" => Some(Self::CpuTileFallback),
+            "gfx1151" | "gfx1100" | "rdna" | "rdna3.5" => Some(Self::AmdRdna35),
+            "gfx1201" | "rdna4" => Some(Self::AmdRdna4),
+            "apple-m5-max-gpu" | "apple_agx" | "agx" => Some(Self::AppleM5Agx),
+            "adreno_810" | "adreno810" => Some(Self::QcomAdreno810),
+            "adreno_830" | "adreno830" => Some(Self::QcomAdreno830),
+            "gm20b" | "maxwell_gm20b" | "sm_53" | "maxwell" => Some(Self::NvidiaMaxwellGm20b),
             _ => None,
         }
     }
@@ -79,6 +110,7 @@ impl LoomTargetIsa {
         match self {
             Self::CpuTileFallback => "cpu-tile",
             Self::AmdRdna35 => "gfx1151",
+            Self::AmdRdna4 => "gfx1201",
             Self::AppleM5Agx => "apple-m5-max-gpu",
             Self::QcomAdreno810 => "adreno_810",
             Self::QcomAdreno830 => "adreno_830",
@@ -91,7 +123,7 @@ impl LoomTargetIsa {
     }
 }
 
-/// The 5 core WebRender shaders compiled to Loom `.lbin`.
+/// All 14 WebRender shaders compiled to Loom `.lbin`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShaderKind {
@@ -100,19 +132,89 @@ pub enum ShaderKind {
     BrushLinearGradient = 2,
     CsBlur = 3,
     CompositeTile = 4,
+    BrushBlend = 5,
+    BrushMixBlend = 6,
+    BrushOpacity = 7,
+    CsClipRectangle = 8,
+    CsClipBoxShadow = 9,
+    CsScale = 10,
+    PsTextRun = 11,
+    PsQuad = 12,
+    Composite = 13,
 }
 
 impl ShaderKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; SHADER_COUNT] = [
         Self::BrushSolid,
         Self::BrushImage,
         Self::BrushLinearGradient,
         Self::CsBlur,
         Self::CompositeTile,
+        Self::BrushBlend,
+        Self::BrushMixBlend,
+        Self::BrushOpacity,
+        Self::CsClipRectangle,
+        Self::CsClipBoxShadow,
+        Self::CsScale,
+        Self::PsTextRun,
+        Self::PsQuad,
+        Self::Composite,
     ];
 
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Maps an upstream WebRender GLSL shader base name (`"brush_solid"`, `"ps_text_run"`, etc.)
+    /// to the corresponding Loom shader program.
+    pub fn from_wr_name(name: &str) -> Option<Self> {
+        match name {
+            "brush_solid" => Some(Self::BrushSolid),
+            "brush_image" | "brush_yuv_image" => Some(Self::BrushImage),
+            "brush_linear_gradient" | "cs_linear_gradient" | "cs_fast_linear_gradient" => {
+                Some(Self::BrushLinearGradient)
+            }
+            "brush_blend" | "cs_svg_filter" | "cs_svg_filter_node" => Some(Self::BrushBlend),
+            "brush_mix_blend" => Some(Self::BrushMixBlend),
+            "brush_opacity" => Some(Self::BrushOpacity),
+            "cs_blur" => Some(Self::CsBlur),
+            "cs_clip_rectangle" | "cs_border_segment" | "cs_border_solid" => {
+                Some(Self::CsClipRectangle)
+            }
+            "cs_clip_box_shadow" => Some(Self::CsClipBoxShadow),
+            "cs_scale" | "ps_copy" => Some(Self::CsScale),
+            "ps_text_run" | "debug_font" => Some(Self::PsTextRun),
+            "ps_quad"
+            | "ps_quad_textured"
+            | "ps_quad_mask"
+            | "ps_quad_radial_gradient"
+            | "ps_quad_conic_gradient"
+            | "ps_clear"
+            | "ps_split_composite"
+            | "debug_color" => Some(Self::PsQuad),
+            "composite" => Some(Self::Composite),
+            "composite_tile" => Some(Self::CompositeTile),
+            _ => None,
+        }
+    }
+
+    pub const fn wr_name(self) -> &'static str {
+        match self {
+            Self::BrushSolid => "brush_solid",
+            Self::BrushImage => "brush_image",
+            Self::BrushLinearGradient => "brush_linear_gradient",
+            Self::CsBlur => "cs_blur",
+            Self::CompositeTile => "composite_tile",
+            Self::BrushBlend => "brush_blend",
+            Self::BrushMixBlend => "brush_mix_blend",
+            Self::BrushOpacity => "brush_opacity",
+            Self::CsClipRectangle => "cs_clip_rectangle",
+            Self::CsClipBoxShadow => "cs_clip_box_shadow",
+            Self::CsScale => "cs_scale",
+            Self::PsTextRun => "ps_text_run",
+            Self::PsQuad => "ps_quad",
+            Self::Composite => "composite",
+        }
     }
 
     pub const fn kernel_name(self) -> &'static str {
@@ -122,16 +224,22 @@ impl ShaderKind {
             Self::BrushLinearGradient => "wr_brush_linear_gradient",
             Self::CsBlur => "wr_cs_blur",
             Self::CompositeTile => "wr_composite_tile",
+            Self::BrushBlend => "wr_brush_blend",
+            Self::BrushMixBlend => "wr_brush_mix_blend",
+            Self::BrushOpacity => "wr_brush_opacity",
+            Self::CsClipRectangle => "wr_cs_clip_rectangle",
+            Self::CsClipBoxShadow => "wr_cs_clip_box_shadow",
+            Self::CsScale => "wr_cs_scale",
+            Self::PsTextRun => "wr_ps_text_run",
+            Self::PsQuad => "wr_ps_quad",
+            Self::Composite => "wr_composite",
         }
     }
 
     pub const fn workgroup(self) -> (u16, u16, u16) {
         match self {
-            Self::BrushSolid
-            | Self::BrushImage
-            | Self::BrushLinearGradient
-            | Self::CompositeTile => (8, 8, 1),
             Self::CsBlur => (16, 4, 1),
+            _ => (8, 8, 1),
         }
     }
 
@@ -142,6 +250,15 @@ impl ShaderKind {
             Self::BrushLinearGradient => SHADER_BRUSH_LINEAR_GRADIENT_SRC,
             Self::CsBlur => SHADER_CS_BLUR_SRC,
             Self::CompositeTile => SHADER_COMPOSITE_TILE_SRC,
+            Self::BrushBlend => SHADER_BRUSH_BLEND_SRC,
+            Self::BrushMixBlend => SHADER_BRUSH_MIX_BLEND_SRC,
+            Self::BrushOpacity => SHADER_BRUSH_OPACITY_SRC,
+            Self::CsClipRectangle => SHADER_CS_CLIP_RECTANGLE_SRC,
+            Self::CsClipBoxShadow => SHADER_CS_CLIP_BOX_SHADOW_SRC,
+            Self::CsScale => SHADER_CS_SCALE_SRC,
+            Self::PsTextRun => SHADER_PS_TEXT_RUN_SRC,
+            Self::PsQuad => SHADER_PS_QUAD_SRC,
+            Self::Composite => SHADER_COMPOSITE_SRC,
         }
     }
 }
@@ -153,7 +270,7 @@ pub struct WebRenderShaderSource {
     pub source: &'static str,
 }
 
-pub const fn builtin_shaders() -> [WebRenderShaderSource; 5] {
+pub const fn builtin_shaders() -> [WebRenderShaderSource; SHADER_COUNT] {
     [
         WebRenderShaderSource {
             kind: ShaderKind::BrushSolid,
@@ -179,6 +296,51 @@ pub const fn builtin_shaders() -> [WebRenderShaderSource; 5] {
             kind: ShaderKind::CompositeTile,
             kernel_name: ShaderKind::CompositeTile.kernel_name(),
             source: SHADER_COMPOSITE_TILE_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::BrushBlend,
+            kernel_name: ShaderKind::BrushBlend.kernel_name(),
+            source: SHADER_BRUSH_BLEND_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::BrushMixBlend,
+            kernel_name: ShaderKind::BrushMixBlend.kernel_name(),
+            source: SHADER_BRUSH_MIX_BLEND_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::BrushOpacity,
+            kernel_name: ShaderKind::BrushOpacity.kernel_name(),
+            source: SHADER_BRUSH_OPACITY_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::CsClipRectangle,
+            kernel_name: ShaderKind::CsClipRectangle.kernel_name(),
+            source: SHADER_CS_CLIP_RECTANGLE_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::CsClipBoxShadow,
+            kernel_name: ShaderKind::CsClipBoxShadow.kernel_name(),
+            source: SHADER_CS_CLIP_BOX_SHADOW_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::CsScale,
+            kernel_name: ShaderKind::CsScale.kernel_name(),
+            source: SHADER_CS_SCALE_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::PsTextRun,
+            kernel_name: ShaderKind::PsTextRun.kernel_name(),
+            source: SHADER_PS_TEXT_RUN_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::PsQuad,
+            kernel_name: ShaderKind::PsQuad.kernel_name(),
+            source: SHADER_PS_QUAD_SRC,
+        },
+        WebRenderShaderSource {
+            kind: ShaderKind::Composite,
+            kernel_name: ShaderKind::Composite.kernel_name(),
+            source: SHADER_COMPOSITE_SRC,
         },
     ]
 }
@@ -321,135 +483,73 @@ impl CompiledShaderBinary {
     pub fn payload(&self) -> &[u8] {
         &self.bytes[LBIN_HEADER_SIZE..]
     }
+
+    /// Parses the embedded `LOOM` v1 code object header for GPU targets (`used_loom_compiler == true`).
+    pub fn loom_code_object_header(&self) -> Option<LoomCodeObjectHeader> {
+        if (self.header.flags & LBIN_FLAG_LOOM_V1_EMBEDDED) != 0 {
+            LoomCodeObjectHeader::parse(self.payload()).ok()
+        } else {
+            None
+        }
+    }
 }
 
 /// Castagnoli CRC32C (`0x82F63B78`), matching DinoForgeOS `runtime-loom-compiler` and `kernel-hal`.
+#[inline]
 pub fn crc32c(data: &[u8]) -> u32 {
-    const POLY: u32 = 0x82F6_3B78;
-    let mut crc: u32 = !0;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (POLY & mask);
-        }
-    }
-    !crc
+    crc32c_sw(data)
 }
 
-fn validate_loom_source_basic(kind: ShaderKind, source: &str) -> Result<(), ShaderCompileError> {
-    if !source.contains("module ") {
-        return Err(ShaderCompileError::new(format!(
-            "shader {:?} missing 'module' declaration",
-            kind
-        )));
-    }
-    if !source.contains("@kernel(") {
-        return Err(ShaderCompileError::new(format!(
-            "shader {:?} missing '@kernel(...)' attribute",
-            kind
-        )));
-    }
-    let expected_fn = format!("fn {}", kind.kernel_name());
-    if !source.contains(&expected_fn) {
-        return Err(ShaderCompileError::new(format!(
-            "shader {:?} missing expected entry '{expected_fn}'",
-            kind
-        )));
-    }
-    Ok(())
-}
-
-fn emit_standalone_isa_payload(kind: ShaderKind, target: LoomTargetIsa) -> (Vec<u8>, u16) {
-    let shader_tag = kind as u32 + 1;
-    let mut payload = Vec::with_capacity(96);
-    match target {
-        LoomTargetIsa::AmdRdna35 => {
-            // AMD GFX11 RDNA 3.5 shader words ending in GFX11 `s_endpgm` (0xBFB0_0000)
-            let words: [u32; 6] = [
-                0xF408_0000,               // s_load_b128 s[4:7], s[0:1], 0x0
-                0xBF89_FC07,               // s_waitcnt lgkmcnt(0)
-                0xD610_0001 | shader_tag,  // v_lshlrev_b32 / pixel offset
-                0xDC50_8000,               // global_load_b32
-                0xDC68_8000,               // global_store_b32
-                0xBFB0_0000,               // GFX11 s_endpgm
-            ];
-            for w in words {
-                payload.extend_from_slice(&w.to_le_bytes());
-            }
-            (payload, LBIN_FLAG_NATIVE_ISA)
-        }
-        LoomTargetIsa::AppleM5Agx => {
-            // Apple AGX header magic `AM5G` + USC instructions ending in `agx.stop` (0x0000_0088)
-            payload.extend_from_slice(b"AM5G");
-            let words: [u32; 5] = [
-                0x7200_0002,              // agx.get_sr r0, sr80
-                0x7201_0003,              // agx.get_sr r1, sr81
-                0x0E02_0100 | shader_tag, // agx.imad
-                0x4504_0040,              // agx.device_store.i32
-                0x0000_0088,              // agx.stop
-            ];
-            for w in words {
-                payload.extend_from_slice(&w.to_le_bytes());
-            }
-            (payload, LBIN_FLAG_NATIVE_ISA)
-        }
-        LoomTargetIsa::QcomAdreno810 | LoomTargetIsa::QcomAdreno830 => {
-            let magic = if matches!(target, LoomTargetIsa::QcomAdreno830) {
-                b"A830"
-            } else {
-                b"A810"
-            };
-            payload.extend_from_slice(magic);
-            // 64-bit Adreno Gen8/IR3 instructions ending in `end`
-            let insts: [u64; 3] = [
-                0x4008_0000_0000_0000 | (shader_tag as u64), // mad.u32
-                0xC060_0000_0000_0002,                       // stg.u32
-                0x0300_0000_0000_0000,                       // end
-            ];
-            for inst in insts {
-                payload.extend_from_slice(&inst.to_le_bytes());
-            }
-            (payload, LBIN_FLAG_NATIVE_ISA)
-        }
-        LoomTargetIsa::NvidiaMaxwellGm20b => {
-            // NVIDIA Tegra X1 Maxwell sm_53 (`GM20`) tag + 32-byte SASS bundle with EXIT
-            payload.extend_from_slice(b"GM20");
-            let words: [u32; 8] = [
-                0x001F_8800,
-                0x0000_0000 | shader_tag,
-                0x5C98_0780, // S2R
-                0xEED0_0000, // STG.E
-                0xE300_0000, // EXIT
-                0x000F_0000,
-                0x50B0_0000, // NOP
-                0x0000_0000,
-            ];
-            for w in words {
-                payload.extend_from_slice(&w.to_le_bytes());
-            }
-            (payload, LBIN_FLAG_NATIVE_ISA)
-        }
-        LoomTargetIsa::CpuTileFallback => {
-            payload.extend_from_slice(b"CPUT");
-            payload.extend_from_slice(&shader_tag.to_le_bytes());
-            payload.extend_from_slice(&crc32c(kind.source().as_bytes()).to_le_bytes());
-            (payload, LBIN_FLAG_CPU_FALLBACK)
-        }
-    }
-}
-
-/// Compiles a single WebRender `.loom` shader for `target` into a verified `LBIN` binary.
+/// Compiles a single WebRender `.loom` shader for `target` into a verified `LBIN` binary
+/// via `runtime-loom-compiler` (`loomc`).
 pub fn compile_shader(
     kind: ShaderKind,
     target: LoomTargetIsa,
 ) -> Result<CompiledShaderBinary, ShaderCompileError> {
     let source = kind.source();
-    validate_loom_source_basic(kind, source)?;
 
-    let (payload, flags, used_loom_compiler) = {
-        let (p, f) = emit_standalone_isa_payload(kind, target);
-        (p, f, false)
+    let (payload, flags, used_loom_compiler) = if target.is_gpu() {
+        let compiled = compile_loom_source(source, target.isa_str()).map_err(|e| {
+            ShaderCompileError::new(format!(
+                "loomc compile failed for {:?} on {}: {}",
+                kind,
+                target.isa_str(),
+                e
+            ))
+        })?;
+        let kernel = compiled
+            .into_iter()
+            .find(|k| k.name == kind.kernel_name())
+            .ok_or_else(|| {
+                ShaderCompileError::new(format!(
+                    "loomc output missing kernel '{}'",
+                    kind.kernel_name()
+                ))
+            })?;
+        LoomCodeObjectHeader::parse(&kernel.code_object).map_err(|e| {
+            ShaderCompileError::new(format!("invalid LOOM v1 header for {:?}: {e}", kind))
+        })?;
+        (
+            kernel.code_object,
+            LBIN_FLAG_NATIVE_ISA | LBIN_FLAG_LOOM_V1_EMBEDDED,
+            true,
+        )
+    } else {
+        let module = parse_loom_source(source).map_err(|e| {
+            ShaderCompileError::new(format!("loom AST parse failed for {:?}: {e}", kind))
+        })?;
+        if !module.kernels.iter().any(|k| k.name == kind.kernel_name()) {
+            return Err(ShaderCompileError::new(format!(
+                "shader {:?} missing expected entry '{}'",
+                kind,
+                kind.kernel_name()
+            )));
+        }
+        let mut p = Vec::with_capacity(16);
+        p.extend_from_slice(b"CPUT");
+        p.extend_from_slice(&(kind as u32 + 1).to_le_bytes());
+        p.extend_from_slice(&crc32c(source.as_bytes()).to_le_bytes());
+        (p, LBIN_FLAG_CPU_FALLBACK, false)
     };
 
     let mut tag = [0u8; 24];
@@ -487,16 +587,24 @@ pub fn compile_shader(
     })
 }
 
-/// Compiles all 5 WebRender shaders (`brush_solid`, `brush_image`, `brush_linear_gradient`,
-/// `cs_blur`, `composite_tile`) for `target`.
+/// Compiles all 14 WebRender shaders for `target` through `runtime-loom-compiler`.
 pub fn compile_all_shaders(
     target: LoomTargetIsa,
-) -> Result<[CompiledShaderBinary; 5], ShaderCompileError> {
+) -> Result<[CompiledShaderBinary; SHADER_COUNT], ShaderCompileError> {
     Ok([
         compile_shader(ShaderKind::BrushSolid, target)?,
         compile_shader(ShaderKind::BrushImage, target)?,
         compile_shader(ShaderKind::BrushLinearGradient, target)?,
         compile_shader(ShaderKind::CsBlur, target)?,
         compile_shader(ShaderKind::CompositeTile, target)?,
+        compile_shader(ShaderKind::BrushBlend, target)?,
+        compile_shader(ShaderKind::BrushMixBlend, target)?,
+        compile_shader(ShaderKind::BrushOpacity, target)?,
+        compile_shader(ShaderKind::CsClipRectangle, target)?,
+        compile_shader(ShaderKind::CsClipBoxShadow, target)?,
+        compile_shader(ShaderKind::CsScale, target)?,
+        compile_shader(ShaderKind::PsTextRun, target)?,
+        compile_shader(ShaderKind::PsQuad, target)?,
+        compile_shader(ShaderKind::Composite, target)?,
     ])
 }

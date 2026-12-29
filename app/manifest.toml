@@ -1,0 +1,14 @@
+# DinoForgeOS Packaged Application Manifest for Mozilla Firefox
+id = "org.mozilla.firefox"
+name = "Mozilla Firefox"
+exec = "/apps/firefox/firefox"
+category = "browser"
+icon = "browser"
+accent = "#FF7139FF"
+pin_dock = true
+publisher = "org.mozilla"
+services = ["fs", "net", "gpu", "ipc", "audio"]
+allow_paths = ["apps/firefox/", "lib/", "etc/ssl/", "tmp/", "home/", "run/"]
+allow_net = false
+allow_devices = ["gpu", "audio"]
+max_vmo_mib = 1024

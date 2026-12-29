@@ -1,0 +1,24 @@
+// WebRender cs_scale shader in DinoForgeOS Loom IR syntax.
+// Scales a render-task texture region using fixed-point bilinear interpolation.
+module webrender.cs_scale;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_cs_scale(
+    dst: global *mut u32,
+    dst_stride: u32,
+    src: global *const u32,
+    src_stride: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < dst_w && ly < dst_h {
+        let sx = @loom.min((lx * src_w) / dst_w, src_w - 1);
+        let sy = @loom.min((ly * src_h) / dst_h, src_h - 1);
+        let texel = src[sy * src_stride + sx];
+        dst[ly * dst_stride + lx] = texel;
+    }
+}

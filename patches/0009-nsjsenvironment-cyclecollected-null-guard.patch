@@ -1,0 +1,68 @@
+diff --git a/dom/base/nsJSEnvironment.cpp b/dom/base/nsJSEnvironment.cpp
+index a175fc9..1529a6b 100644
+--- a/dom/base/nsJSEnvironment.cpp
++++ b/dom/base/nsJSEnvironment.cpp
+@@ -1616,8 +1616,10 @@ bool CCGCScheduler::CCRunnerFired(TimeStamp aDeadline) {
+         break;
+ 
+       case CCRunnerAction::MinorGC:
+-        JS::MaybeRunNurseryCollection(CycleCollectedJSRuntime::Get()->Runtime(),
+-                                      step.mParam.mReason);
++        if (CycleCollectedJSRuntime* ccrt = CycleCollectedJSRuntime::Get();
++            ccrt && ccrt->Runtime()) {
++          JS::MaybeRunNurseryCollection(ccrt->Runtime(), step.mParam.mReason);
++        }
+         sScheduler->NoteMinorGCEnd();
+         break;
+ 
+@@ -1733,10 +1735,14 @@ void nsJSContext::MaybeRunNextCollectorSlice(nsIDocShell* aDocShell,
+                                // it isn't called all the time if there are for
+                                // example multiple iframes loading at the same
+                                // time.
+-                               JS::RunNurseryCollection(
+-                                   CycleCollectedJSRuntime::Get()->Runtime(),
+-                                   JS::GCReason::PREPARE_FOR_PAGELOAD,
+-                                   mozilla::TimeDuration::FromMilliseconds(16));
++                               if (CycleCollectedJSRuntime* ccrt =
++                                       CycleCollectedJSRuntime::Get();
++                                   ccrt && ccrt->Runtime()) {
++                                 JS::RunNurseryCollection(
++                                     ccrt->Runtime(),
++                                     JS::GCReason::PREPARE_FOR_PAGELOAD,
++                                     mozilla::TimeDuration::FromMilliseconds(16));
++                               }
+                              }),
+       EventQueuePriority::Idle);
+ }
+@@ -1753,7 +1759,12 @@ void nsJSContext::MaybePokeGC() {
+     return;
+   }
+ 
+-  JSRuntime* rt = CycleCollectedJSRuntime::Get()->Runtime();
++  CycleCollectedJSRuntime* ccrt = CycleCollectedJSRuntime::Get();
++  if (!ccrt || !ccrt->Runtime()) {
++    return;
++  }
++
++  JSRuntime* rt = ccrt->Runtime();
+   JS::GCReason reason = JS::WantEagerMinorGC(rt);
+   if (reason != JS::GCReason::NO_REASON) {
+     MOZ_ASSERT(reason == JS::GCReason::EAGER_NURSERY_COLLECTION);
+diff --git a/xpcom/base/CycleCollectedJSContext.cpp b/xpcom/base/CycleCollectedJSContext.cpp
+index 3f3bf96..49cd16d 100644
+--- a/xpcom/base/CycleCollectedJSContext.cpp
++++ b/xpcom/base/CycleCollectedJSContext.cpp
+@@ -106,11 +106,12 @@ CycleCollectedJSContext::~CycleCollectedJSContext() {
+   JS_DestroyContext(mJSContext);
+   mJSContext = nullptr;
+ 
++  mOwningThread->SetScriptObserver(nullptr);
++
+   nsCycleCollector_forgetJSContext();
+ 
+   mozilla::dom::DestroyScriptSettings();
+ 
+-  mOwningThread->SetScriptObserver(nullptr);
+   NS_RELEASE(mOwningThread);
+ 
+   delete mRuntime;

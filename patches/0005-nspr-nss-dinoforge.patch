@@ -1,0 +1,628 @@
+diff -ruN a/nsprpub/configure b/nsprpub/configure
+--- a/nsprpub/configure	2026-12-27 18:24:09
++++ b/nsprpub/configure	2026-12-27 22:47:58
+@@ -5584,6 +5584,7 @@
+     OS_RELEASE=
+     OS_TEST="${target_cpu}"
+     case "${target_os}" in
++        dinoforge*)   OS_ARCH=DinoForge ;;
+         linux*)       OS_ARCH=Linux ;;
+         solaris*)     OS_ARCH=SunOS OS_RELEASE=5 ;;
+         mingw*)       OS_ARCH=WINNT CPU_ARCH=x86 ;;
+@@ -6764,6 +6765,31 @@
+     fi
+     ;;
+ 
++*-dinoforge*)
++    if test -z "$USE_NSPR_THREADS"; then
++        USE_PTHREADS=1
++        IMPL_STRATEGY=_PTH
++    fi
++    $as_echo "#define XP_UNIX 1" >>confdefs.h
++    $as_echo "#define DINOFORGE 1" >>confdefs.h
++    $as_echo "#define _GNU_SOURCE 1" >>confdefs.h
++    $as_echo "#define HAVE_FCNTL_FILE_LOCKING 1" >>confdefs.h
++    $as_echo "#define HAVE_POINTER_LOCALTIME_R 1" >>confdefs.h
++    $as_echo "#define _REENTRANT 1" >>confdefs.h
++    CFLAGS="$CFLAGS -Wall"
++    CXXFLAGS="$CXXFLAGS -Wall"
++    MDCPUCFG_H=_dinoforge.cfg
++    PR_MD_CSRCS=dinoforge.c
++    MKSHLIB='$(CC) $(DSO_LDOPTS) -o $@'
++    DSO_CFLAGS=-fPIC
++    DSO_LDOPTS='-shared -Wl,-soname -Wl,$(notdir $@)'
++    _OPTIMIZE_FLAGS=-O2
++    _DEBUG_FLAGS="-g -fno-inline"
++    COMPILER_TAG=_clang
++    CPU_ARCH=$OS_TEST
++    CPU_ARCH_TAG=_${CPU_ARCH}
++    ;;
++
+ *-linux*|*-gnu*|*-k*bsd*-gnu|*-android*|*-linuxandroid*)
+     if test -z "$USE_NSPR_THREADS"; then
+         USE_PTHREADS=1
+@@ -8002,7 +8028,7 @@
+             _PTHREAD_LDFLAGS=-pthread
+         fi
+         ;;
+-    *-linux*|*-gnu*|*-k*bsd*-gnu)
++    *-dinoforge*|*-linux*|*-gnu*|*-k*bsd*-gnu)
+         $as_echo "#define _REENTRANT 1" >>confdefs.h
+ 
+         ;;
+@@ -8090,7 +8116,7 @@
+ 
+     fi
+     ;;
+-*-linux*|*-gnu*|*-k*bsd*-gnu)
++*-dinoforge*|*-linux*|*-gnu*|*-k*bsd*-gnu)
+     if test -n "$USE_NSPR_THREADS"; then
+         $as_echo "#define _PR_LOCAL_THREADS_ONLY 1" >>confdefs.h
+ 
+diff -ruN a/nsprpub/configure.in b/nsprpub/configure.in
+--- a/nsprpub/configure.in	2026-12-27 18:24:09
++++ b/nsprpub/configure.in	2026-12-27 22:47:58
+@@ -818,6 +818,7 @@
+     OS_RELEASE=
+     OS_TEST="${target_cpu}"
+     case "${target_os}" in
++        dinoforge*)   OS_ARCH=DinoForge ;;
+         linux*)       OS_ARCH=Linux ;;
+         solaris*)     OS_ARCH=SunOS OS_RELEASE=5 ;;
+         mingw*)       OS_ARCH=WINNT CPU_ARCH=x86 ;;
+@@ -1637,6 +1638,31 @@
+     fi
+     ;;
+ 
++*-dinoforge*)
++    if test -z "$USE_NSPR_THREADS"; then
++        USE_PTHREADS=1
++        IMPL_STRATEGY=_PTH
++    fi
++    AC_DEFINE(XP_UNIX)
++    AC_DEFINE(DINOFORGE)
++    AC_DEFINE(_GNU_SOURCE)
++    AC_DEFINE(HAVE_FCNTL_FILE_LOCKING)
++    AC_DEFINE(HAVE_POINTER_LOCALTIME_R)
++    AC_DEFINE(_REENTRANT)
++    CFLAGS="$CFLAGS -Wall"
++    CXXFLAGS="$CXXFLAGS -Wall"
++    MDCPUCFG_H=_dinoforge.cfg
++    PR_MD_CSRCS=dinoforge.c
++    MKSHLIB='$(CC) $(DSO_LDOPTS) -o $@'
++    DSO_CFLAGS=-fPIC
++    DSO_LDOPTS='-shared -Wl,-soname -Wl,$(notdir $@)'
++    _OPTIMIZE_FLAGS=-O2
++    _DEBUG_FLAGS="-g -fno-inline"
++    COMPILER_TAG=_clang
++    CPU_ARCH=$OS_TEST
++    CPU_ARCH_TAG=_${CPU_ARCH}
++    ;;
++
+ *-linux*|*-gnu*|*-k*bsd*-gnu|*-android*|*-linuxandroid*)
+     if test -z "$USE_NSPR_THREADS"; then
+         USE_PTHREADS=1
+@@ -2519,7 +2545,7 @@
+             _PTHREAD_LDFLAGS=-pthread
+         fi
+         ;;
+-    *-linux*|*-gnu*|*-k*bsd*-gnu)
++    *-dinoforge*|*-linux*|*-gnu*|*-k*bsd*-gnu)
+         AC_DEFINE(_REENTRANT)
+         ;;
+     esac
+@@ -2590,7 +2616,7 @@
+         AC_DEFINE_UNQUOTED(_POSIX_C_SOURCE,199506L)
+     fi
+     ;;
+-*-linux*|*-gnu*|*-k*bsd*-gnu)
++*-dinoforge*|*-linux*|*-gnu*|*-k*bsd*-gnu)
+     if test -n "$USE_NSPR_THREADS"; then
+         AC_DEFINE(_PR_LOCAL_THREADS_ONLY)
+     fi
+diff -ruN a/nsprpub/pr/include/md/_pth.h b/nsprpub/pr/include/md/_pth.h
+--- a/nsprpub/pr/include/md/_pth.h	2026-12-27 18:24:09
++++ b/nsprpub/pr/include/md/_pth.h	2026-12-27 22:47:58
+@@ -85,6 +85,7 @@
+  *   recursion ensues.
+  */
+ #if defined(AIX) || defined(SOLARIS) \
++    || defined(DINOFORGE) \
+     || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
+     || defined(HPUX) || defined(FREEBSD) \
+     || defined(NETBSD) || defined(OPENBSD) || defined(BSDI) \
+@@ -113,6 +114,7 @@
+  * These platforms don't have sigtimedwait()
+  */
+ #if (defined(AIX) && !defined(AIX4_3_PLUS)) \
++    || defined(DINOFORGE) \
+     || defined(LINUX) || defined(__GNU__)|| defined(__GLIBC__) \
+     || defined(FREEBSD) || defined(NETBSD) || defined(OPENBSD) \
+     || defined(BSDI) || defined(UNIXWARE) \
+@@ -132,7 +134,7 @@
+ #include <sys/sched.h>
+ #define PT_PRIO_MIN            sched_get_priority_min(SCHED_OTHER)
+ #define PT_PRIO_MAX            sched_get_priority_max(SCHED_OTHER)
+-#elif defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
++#elif defined(DINOFORGE) || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
+     || defined(FREEBSD)
+ #define PT_PRIO_MIN            sched_get_priority_min(SCHED_OTHER)
+ #define PT_PRIO_MAX            sched_get_priority_max(SCHED_OTHER)
+@@ -174,6 +176,7 @@
+ extern int (*_PT_aix_yield_fcn)();
+ #define _PT_PTHREAD_YIELD()         (*_PT_aix_yield_fcn)()
+ #elif defined(HPUX) || defined(SOLARIS) \
++    || defined(DINOFORGE) \
+     || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
+     || defined(FREEBSD) || defined(NETBSD) || defined(OPENBSD) \
+     || defined(BSDI) || defined(NTO) || defined(DARWIN) \
+diff -ruN a/nsprpub/pr/include/md/_unixos.h b/nsprpub/pr/include/md/_unixos.h
+--- a/nsprpub/pr/include/md/_unixos.h	2026-12-27 18:24:09
++++ b/nsprpub/pr/include/md/_unixos.h	2026-12-27 22:47:58
+@@ -14,7 +14,7 @@
+  * Linux: FD_SETSIZE is defined in /usr/include/sys/select.h and should
+  * not be redefined.
+  */
+-#if !defined(LINUX) && !defined(__GNU__) && !defined(__GLIBC__) \
++#if !defined(DINOFORGE) && !defined(LINUX) && !defined(__GNU__) && !defined(__GLIBC__) \
+     && !defined(DARWIN)
+ #ifndef FD_SETSIZE
+ #define FD_SETSIZE  4096
+diff -ruN a/nsprpub/pr/include/md/prosdep.h b/nsprpub/pr/include/md/prosdep.h
+--- a/nsprpub/pr/include/md/prosdep.h	2026-12-27 18:24:09
++++ b/nsprpub/pr/include/md/prosdep.h	2026-12-27 22:47:58
+@@ -49,6 +49,9 @@
+ #elif defined(HPUX)
+ #include "md/_hpux.h"
+ 
++#elif defined(DINOFORGE)
++#include "md/_dinoforge.h"
++
+ #elif defined(LINUX) || defined(__GNU__) || defined(__GLIBC__)
+ #include "md/_linux.h"
+ 
+diff -ruN a/nsprpub/pr/src/Makefile.in b/nsprpub/pr/src/Makefile.in
+--- a/nsprpub/pr/src/Makefile.in	2026-12-27 18:24:09
++++ b/nsprpub/pr/src/Makefile.in	2026-12-27 22:47:58
+@@ -102,10 +102,12 @@
+ MKSHLIB += $(MAPFILE)
+ endif
+ 
+-# Linux, GNU/Hurd, and GNU/kFreeBSD systems
+-ifneq (,$(filter Linux GNU%,$(OS_ARCH)))
++# DinoForgeOS, Linux, GNU/Hurd, and GNU/kFreeBSD systems
++ifneq (,$(filter DinoForge Linux GNU%,$(OS_ARCH)))
+ ifeq ($(USE_PTHREADS), 1)
+-ifeq ($(OS_TARGET),Android)
++ifeq ($(OS_ARCH),DinoForge)
++OS_LIBS		=
++else ifeq ($(OS_TARGET),Android)
+ # Android has no libpthread.so in NDK
+ OS_LIBS		= -ldl
+ else
+@@ -115,8 +117,10 @@
+ OS_LIBS		= -ldl
+ endif
+ ifneq ($(OS_TARGET),Android)
+-# Android has no librt - realtime functions are in libc
++ifneq ($(OS_ARCH),DinoForge)
++# Android and DinoForge have no separate librt
+ OS_LIBS		+= -lrt
++endif
+ endif
+ endif
+ 
+diff -ruN a/nsprpub/pr/src/md/unix/unix_errors.c b/nsprpub/pr/src/md/unix/unix_errors.c
+--- a/nsprpub/pr/src/md/unix/unix_errors.c	2026-12-27 18:24:09
++++ b/nsprpub/pr/src/md/unix/unix_errors.c	2026-12-27 22:47:58
+@@ -541,6 +541,11 @@
+         case ENXIO:
+             prError = PR_IO_ERROR;
+             break;
++#if defined(DINOFORGE)
++        case EAGAIN:
++            prError = PR_IN_PROGRESS_ERROR;
++            break;
++#endif
+         default:
+             _MD_unix_map_default_error(err);
+             return;
+diff -ruN a/nsprpub/pr/src/md/unix/uxrng.c b/nsprpub/pr/src/md/unix/uxrng.c
+--- a/nsprpub/pr/src/md/unix/uxrng.c	2026-12-27 18:24:09
++++ b/nsprpub/pr/src/md/unix/uxrng.c	2026-12-27 22:47:58
+@@ -62,6 +62,14 @@
+     return 0;
+ }
+ 
++#elif defined(DINOFORGE)
++
++static size_t
++GetHighResClock(void *buf, size_t maxbytes)
++{
++    return _MD_DINOFORGE_GetRandom(buf, maxbytes);
++}
++
+ #elif (defined(LINUX) || defined(FREEBSD) || defined(__FreeBSD_kernel__) \
+     || defined(NETBSD) || defined(__NetBSD_kernel__) || defined(OPENBSD) \
+     || defined(__GNU__))
+diff -ruN a/nsprpub/pr/src/md/unix/unix.c b/nsprpub/pr/src/md/unix/unix.c
+--- a/nsprpub/pr/src/md/unix/unix.c	2026-12-27 18:24:09
++++ b/nsprpub/pr/src/md/unix/unix.c	2026-12-28 07:45:00
+@@ -2952,7 +2952,11 @@
+     struct timeval tv;
+     PRInt64 s, us, s2us;
+ 
++#if defined(DINOFORGE)
++    _MD_DINOFORGE_GetTimeOfDay(&tv);
++#else
+     GETTIMEOFDAY(&tv);
++#endif
+     LL_I2L(s2us, PR_USEC_PER_SEC);
+     LL_I2L(s, tv.tv_sec);
+     LL_I2L(us, tv.tv_usec);
+diff -ruN a/nsprpub/pr/src/misc/prnetdb.c b/nsprpub/pr/src/misc/prnetdb.c
+--- a/nsprpub/pr/src/misc/prnetdb.c	2026-12-27 22:53:37
++++ b/nsprpub/pr/src/misc/prnetdb.c	2026-12-27 22:53:37
+@@ -679,6 +679,29 @@
+         _PR_ImplicitInitialization();
+     }
+ 
++#if defined(DINOFORGE)
++    {
++        PRUint32 ipv4_be = 0;
++        if (_MD_DINOFORGE_DnsLookup(name, &ipv4_be) == PR_SUCCESS) {
++            char *addr_list[2] = { (char *)&ipv4_be, NULL };
++            char *aliases[1] = { NULL };
++            struct hostent local_he;
++            local_he.h_name = (char *)name;
++            local_he.h_aliases = aliases;
++            local_he.h_addrtype = AF_INET;
++            local_he.h_length = 4;
++            local_he.h_addr_list = addr_list;
++            rv = CopyHostent(&local_he, &buf, &bufsize, _PRIPAddrNoConversion, hp);
++            if (PR_SUCCESS != rv) {
++                PR_SetError(PR_INSUFFICIENT_RESOURCES_ERROR, 0);
++            }
++            return rv;
++        }
++        PR_SetError(PR_DIRECTORY_LOOKUP_ERROR, 0);
++        return PR_FAILURE;
++    }
++#endif
++
+ #if defined(_PR_HAVE_GETHOST_R)
+     tmpbuf = localbuf;
+     if (bufsize > sizeof(localbuf))
+@@ -919,6 +942,30 @@
+     }
+ #elif defined(_PR_HAVE_GETIPNODEBYNAME)
+     h = getipnodebyname(name, md_af, tmp_flags, &error_num);
++#elif defined(DINOFORGE)
++    {
++        PRUint32 ipv4_be = 0;
++        if (af == PR_AF_INET || (af == PR_AF_INET6 && (flags & PR_AI_V4MAPPED))) {
++            if (_MD_DINOFORGE_DnsLookup(name, &ipv4_be) == PR_SUCCESS) {
++                char *aliases[1] = { NULL };
++                char *addr_list[2] = { (char *)&ipv4_be, NULL };
++                struct hostent local_he;
++                local_he.h_name = (char *)name;
++                local_he.h_aliases = aliases;
++                local_he.h_addrtype = AF_INET;
++                local_he.h_length = 4;
++                local_he.h_addr_list = addr_list;
++                rv = CopyHostent(&local_he, &buf, &bufsize,
++                    (af == PR_AF_INET6) ? _PRIPAddrIPv4Mapped : _PRIPAddrNoConversion, hp);
++                if (PR_SUCCESS != rv) {
++                    PR_SetError(PR_INSUFFICIENT_RESOURCES_ERROR, 0);
++                }
++                return rv;
++            }
++        }
++        PR_SetError(PR_DIRECTORY_LOOKUP_ERROR, 0);
++        return PR_FAILURE;
++    }
+ #else
+ #error "Unknown name-to-address translation function"
+ #endif  /* _PR_HAVE_GETHOSTBYNAME2 */
+@@ -2194,7 +2241,13 @@
+ 
+     PR_snprintf(tmpBuf, tmpBufSize, "%u", port );
+ 
+-#if !defined(_PR_HAVE_GETADDRINFO) || !defined(AI_PASSIVE)
++#if defined(DINOFORGE)
++    memset(result, 0, sizeof(PRNetAddr));
++    result->inet.family = PR_AF_INET;
++    result->inet.port = PR_htons(port);
++    result->inet.ip = PR_htonl(PR_INADDR_LOOPBACK);
++    return PR_SUCCESS;
++#elif !defined(_PR_HAVE_GETADDRINFO) || !defined(AI_PASSIVE)
+     PR_SetError(PR_NOT_IMPLEMENTED_ERROR, 0);
+     return PR_FAILURE;
+ #else
+diff -ruN a/nsprpub/pr/src/misc/prtime.c b/nsprpub/pr/src/misc/prtime.c
+--- a/nsprpub/pr/src/misc/prtime.c	2026-12-27 18:24:09
++++ b/nsprpub/pr/src/misc/prtime.c	2026-12-27 22:47:58
+@@ -1835,7 +1835,7 @@
+          * additional fields: tm_zone and tm_gmtoff.
+          */
+ 
+-#if (__GLIBC__ >= 2) || defined(NETBSD) \
++#if (__GLIBC__ >= 2) || defined(DINOFORGE) || defined(NETBSD) \
+         || defined(OPENBSD) || defined(FREEBSD) \
+         || defined(DARWIN) || defined(ANDROID)
+         a.tm_zone = NULL;
+diff -ruN a/nsprpub/pr/src/pthreads/ptio.c b/nsprpub/pr/src/pthreads/ptio.c
+--- a/nsprpub/pr/src/pthreads/ptio.c	2026-12-27 18:24:09
++++ b/nsprpub/pr/src/pthreads/ptio.c	2026-12-27 22:47:58
+@@ -189,7 +189,7 @@
+ #elif (defined(AIX) && !defined(AIX4_1)) \
+     || defined(SOLARIS) \
+     || defined(HPUX10_30) || defined(HPUX11) \
+-    || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
++    || defined(DINOFORGE) || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
+     || defined(FREEBSD) || defined(NETBSD) || defined(OPENBSD) \
+     || defined(BSDI) || defined(NTO) || defined(DARWIN) \
+     || defined(UNIXWARE) || defined(RISCOS)
+@@ -620,7 +620,11 @@
+                 tmp_pfd.fd = op->arg1.osfd;
+                 tmp_pfd.events = op->event;
+ 
++#if defined(DINOFORGE)
++                rv = _MD_DINOFORGE_Poll(&tmp_pfd, 1, msecs);
++#else
+                 rv = poll(&tmp_pfd, 1, msecs);
++#endif
+ 
+                 if (_PT_THREAD_INTERRUPTED(self))
+                 {
+@@ -684,7 +688,11 @@
+                     wait_for_remaining = PR_FALSE;
+                     msecs = PT_DEFAULT_POLL_MSEC;
+                 }
++#if defined(DINOFORGE)
++                rv = _MD_DINOFORGE_Poll(&tmp_pfd, 1, msecs);
++#else
+                 rv = poll(&tmp_pfd, 1, msecs);
++#endif
+ 
+                 if (_PT_THREAD_INTERRUPTED(self))
+                 {
+@@ -1647,7 +1655,11 @@
+ #endif
+     rv = connect(fd->secret->md.osfd, (struct sockaddr*)addrp, addr_len);
+     syserrno = errno;
++#if defined(DINOFORGE)
++    if ((-1 == rv) && (EINPROGRESS == syserrno || EAGAIN == syserrno) && (!fd->secret->nonblocking))
++#else
+     if ((-1 == rv) && (EINPROGRESS == syserrno) && (!fd->secret->nonblocking))
++#endif
+     {
+         if (PR_INTERVAL_NO_WAIT == timeout) {
+             syserrno = ETIMEDOUT;
+@@ -3521,7 +3533,7 @@
+ };
+ 
+ #if defined(HPUX) || defined(SOLARIS) \
+-    || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
++    || defined(DINOFORGE) || defined(LINUX) || defined(__GNU__) || defined(__GLIBC__) \
+     || defined(AIX) || defined(FREEBSD) || defined(NETBSD) \
+     || defined(OPENBSD) || defined(BSDI) || defined(NTO) \
+     || defined(DARWIN) || defined(UNIXWARE) || defined(RISCOS)
+@@ -4271,7 +4283,11 @@
+             }
+ 
+ retry:
++#if defined(DINOFORGE)
++            ready = _MD_DINOFORGE_Poll(syspoll, npds, msecs);
++#else
+             ready = poll(syspoll, npds, msecs);
++#endif
+             if (-1 == ready)
+             {
+                 PRIntn oserror = errno;
+diff -ruN a/nsprpub/pr/src/pthreads/ptthread.c b/nsprpub/pr/src/pthreads/ptthread.c
+--- a/nsprpub/pr/src/pthreads/ptthread.c	2026-12-27 18:24:09
++++ b/nsprpub/pr/src/pthreads/ptthread.c	2026-12-28 11:46:00
+@@ -36,6 +36,10 @@
+ #define gettid() (syscall(SYS_gettid))
+ #endif
+ #endif
++
++#ifdef DINOFORGE
++#undef _POSIX_THREAD_PRIORITY_SCHEDULING
++#endif
+ 
+ /*
+  * Record whether or not we have the privilege to set the scheduling
+@@ -1414,7 +1418,7 @@
+     {
+ #if !defined(FREEBSD) && !defined(NETBSD) && !defined(OPENBSD) \
+     && !defined(BSDI) && !defined(UNIXWARE) \
+-    && !defined(DARWIN) && !defined(RISCOS)
++    && !defined(DARWIN) && !defined(RISCOS) && !defined(DINOFORGE)
+         PRIntn rv;
+         sigwait(&sigwait_set, &rv);
+ #endif
+diff -ruN a/security/nss/coreconf/arch.mk b/security/nss/coreconf/arch.mk
+--- a/security/nss/coreconf/arch.mk	2026-12-27 18:24:10
++++ b/security/nss/coreconf/arch.mk	2026-12-27 22:47:58
+@@ -220,6 +220,11 @@
+    endif
+ endif
+ 
++ifeq ($(OS_TARGET),DinoForge)
++   OS_ARCH = DinoForge
++   OS_RELEASE =
++endif
++
+ ifndef OS_TARGET
+ ifeq ($(OS_ARCH), WINNT)
+     OS_TARGET = WIN95
+diff -ruN a/security/nss/coreconf/config.mk b/security/nss/coreconf/config.mk
+--- a/security/nss/coreconf/config.mk	2026-12-27 18:24:10
++++ b/security/nss/coreconf/config.mk	2026-12-27 22:47:58
+@@ -31,7 +31,7 @@
+ #######################################################################
+ 
+ TARGET_OSES = FreeBSD BSD_OS NetBSD OpenUNIX OS2 QNX Darwin OpenBSD \
+-              AIX RISCOS WINNT WIN95 Linux Android
++              AIX RISCOS WINNT WIN95 Linux Android DinoForge
+ 
+ ifeq (,$(filter-out $(TARGET_OSES),$(OS_TARGET)))
+ include $(CORE_DEPTH)/coreconf/$(OS_TARGET).mk
+diff -ruN a/security/nss/lib/freebl/Makefile b/security/nss/lib/freebl/Makefile
+--- a/security/nss/lib/freebl/Makefile	2026-12-27 18:24:10
++++ b/security/nss/lib/freebl/Makefile	2026-12-27 22:47:58
+@@ -272,7 +272,7 @@
+ endif
+ endif # Darwin
+ 
+-ifeq ($(OS_TARGET),Linux)
++ifneq (,$(filter Linux DinoForge,$(OS_TARGET)))
+ ifeq ($(CPU_ARCH),x86_64)
+     # Lower case s on mpi_amd64_common due to make implicit rules.
+     ASFILES  = arcfour-amd64-gas.s mpi_amd64_common.s
+@@ -366,7 +366,7 @@
+ # to bind the blapi function references in FREEBLVector vector
+ # (ldvector.c) to the blapi functions defined in the freebl
+ # shared libraries.
+-ifeq (,$(filter-out BSD_OS FreeBSD Linux NetBSD OpenBSD, $(OS_TARGET)))
++ifeq (,$(filter-out BSD_OS FreeBSD Linux NetBSD OpenBSD DinoForge, $(OS_TARGET)))
+     MKSHLIB += -Wl,-Bsymbolic
+ endif
+ 
+@@ -722,7 +722,7 @@
+ 
+ # Bugzilla Bug 333917: the non-x86 code in desblapi.c seems to violate
+ # ANSI C's strict aliasing rules.
+-ifeq ($(OS_TARGET),Linux)
++ifneq (,$(filter Linux DinoForge,$(OS_TARGET)))
+ ifneq ($(CPU_ARCH),x86)
+ $(OBJDIR)/$(PROG_PREFIX)desblapi$(OBJ_SUFFIX): desblapi.c | $$(@D)/d
+ ifdef NEED_ABSOLUTE_PATH
+@@ -745,7 +745,9 @@
+ #     .set  Htbl, %rdi
+ # So we can't use Clang's integrated assembler with intel-gcm.s.
+ ifdef CC_IS_CLANG
++ifneq ($(OS_TARGET),DinoForge)
+ $(OBJDIR)/$(PROG_PREFIX)intel-gcm$(OBJ_SUFFIX): CFLAGS += -no-integrated-as
++endif
+ endif
+ endif
+ 
+diff -ruN a/security/nss/lib/freebl/blinit.c b/security/nss/lib/freebl/blinit.c
+--- a/security/nss/lib/freebl/blinit.c	2026-12-27 18:24:10
++++ b/security/nss/lib/freebl/blinit.c	2026-12-27 22:47:58
+@@ -188,7 +188,7 @@
+ 
+ #if defined(__aarch64__)
+ 
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__dinoforge__)
+ // Defines from hwcap.h in Linux kernel - ARM64
+ #ifndef HWCAP_AES
+ #define HWCAP_AES (1 << 3)
+@@ -202,7 +202,7 @@
+ #ifndef HWCAP_SHA2
+ #define HWCAP_SHA2 (1 << 6)
+ #endif
+-#endif /* defined(__linux__) */
++#endif /* defined(__linux__) || defined(__dinoforge__) */
+ 
+ #if defined(__FreeBSD__)
+ #include <stdint.h>
+@@ -234,7 +234,7 @@
+     arm_pmull_support_ = arm_crypto_support;
+     arm_sha1_support_ = arm_crypto_support;
+     arm_sha2_support_ = arm_crypto_support;
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__dinoforge__)
+     if (getauxval) {
+         long hwcaps = getauxval(AT_HWCAP);
+         arm_aes_support_ = (hwcaps & HWCAP_AES) == HWCAP_AES;
+diff -ruN a/security/nss/lib/freebl/config.mk b/security/nss/lib/freebl/config.mk
+--- a/security/nss/lib/freebl/config.mk	2026-12-27 18:24:10
++++ b/security/nss/lib/freebl/config.mk	2026-12-27 22:47:58
+@@ -86,7 +86,7 @@
+ endif
+ endif
+ 
+-ifeq ($(OS_ARCH), Darwin)
++ifeq ($(OS_TARGET), Darwin)
+ EXTRA_SHARED_LIBS += -dylib_file @executable_path/libplc4.dylib:$(DIST)/lib/libplc4.dylib -dylib_file @executable_path/libplds4.dylib:$(DIST)/lib/libplds4.dylib
+ endif
+ 
+diff -ruN a/security/nss/lib/freebl/unix_urandom.c b/security/nss/lib/freebl/unix_urandom.c
+--- a/security/nss/lib/freebl/unix_urandom.c	2026-12-27 18:24:10
++++ b/security/nss/lib/freebl/unix_urandom.c	2026-12-27 22:47:58
+@@ -33,7 +33,7 @@
+     size_t fileBytes = 0;
+     unsigned char *buffer = dest;
+ 
+-#if defined(__OpenBSD__) || (defined(__FreeBSD__) && __FreeBSD_version >= 1200000) || (defined(LINUX) && defined(__GLIBC__) && ((__GLIBC__ > 2) || ((__GLIBC__ == 2) && (__GLIBC_MINOR__ >= 25))))
++#if defined(__OpenBSD__) || (defined(__FreeBSD__) && __FreeBSD_version >= 1200000) || (defined(LINUX) && defined(__GLIBC__) && ((__GLIBC__ > 2) || ((__GLIBC__ == 2) && (__GLIBC_MINOR__ >= 25)))) || defined(__dinoforge__)
+     int result;
+ 
+     while (fileBytes < maxLen) {
+diff -ruN a/security/nss/lib/softoken/softoken.h b/security/nss/lib/softoken/softoken.h
+--- a/security/nss/lib/softoken/softoken.h	2026-12-27 18:24:10
++++ b/security/nss/lib/softoken/softoken.h	2026-12-27 22:47:58
+@@ -185,6 +185,10 @@
+ 
+ #define CHECK_FORK_MIXED
+ 
++#elif defined(DINOFORGE)
++
++#define CHECK_FORK_GETPID
++
+ #elif defined(LINUX) || defined(__GLIBC__) || defined(FREEBSD) || defined(OPENBSD)
+ 
+ #define CHECK_FORK_PTHREAD
+diff -ruN a/security/nss/lib/ssl/sslmutex.c b/security/nss/lib/ssl/sslmutex.c
+--- a/security/nss/lib/ssl/sslmutex.c	2026-12-27 18:24:10
++++ b/security/nss/lib/ssl/sslmutex.c	2026-12-27 22:47:58
+@@ -60,7 +60,7 @@
+     return SECSuccess;
+ }
+ 
+-#if defined(LINUX) || defined(AIX) || defined(BSDI) || \
++#if defined(DINOFORGE) || defined(LINUX) || defined(AIX) || defined(BSDI) || \
+     (defined(NETBSD) && __NetBSD_Version__ < 500000000) || defined(OPENBSD) || defined(__GLIBC__)
+ 
+ #include <unistd.h>
+diff -ruN a/security/nss/lib/ssl/sslmutex.h b/security/nss/lib/ssl/sslmutex.h
+--- a/security/nss/lib/ssl/sslmutex.h	2026-12-27 18:24:10
++++ b/security/nss/lib/ssl/sslmutex.h	2026-12-27 22:47:58
+@@ -49,7 +49,7 @@
+ 
+ typedef int sslPID;
+ 
+-#elif defined(LINUX) || defined(AIX) || defined(BSDI) || \
++#elif defined(DINOFORGE) || defined(LINUX) || defined(AIX) || defined(BSDI) || \
+     (defined(NETBSD) && __NetBSD_Version__ < 500000000) || defined(OPENBSD) || defined(__GLIBC__)
+ 
+ #include <sys/types.h>
+diff -ruN a/security/nss/lib/ssl/sslsnce.c b/security/nss/lib/ssl/sslsnce.c
+--- a/security/nss/lib/ssl/sslsnce.c	2026-12-27 18:24:10
++++ b/security/nss/lib/ssl/sslsnce.c	2026-12-27 22:47:58
+@@ -235,7 +235,7 @@
+ #define MAX_SSL3_TIMEOUT 86400L /* 24 hours */
+ #define MIN_SSL3_TIMEOUT 5      /* seconds  */
+ 
+-#if defined(AIX) || defined(LINUX) || defined(NETBSD) || defined(OPENBSD)
++#if defined(DINOFORGE) || defined(AIX) || defined(LINUX) || defined(NETBSD) || defined(OPENBSD)
+ #define MAX_SID_CACHE_LOCKS 8 /* two FDs per lock */
+ #else
+ #define MAX_SID_CACHE_LOCKS 256
+diff -ruN a/nsprpub/build/autoconf/config.sub b/nsprpub/build/autoconf/config.sub
+--- a/nsprpub/build/autoconf/config.sub	2026-12-27 22:49:21
++++ b/nsprpub/build/autoconf/config.sub	2026-12-27 22:49:21
+@@ -1722,7 +1722,7 @@
+ 	     | skyos* | haiku* | rdos* | toppers* | drops* | es* \
+ 	     | onefs* | tirtos* | phoenix* | fuchsia* | redox* | bme* \
+ 	     | midnightbsd* | amdhsa* | unleashed* | emscripten* | wasi* \
+-	     | nsk* | powerunix* | genode* | zvmoe* )
++	     | nsk* | powerunix* | genode* | zvmoe* | dinoforge* )
+ 		;;
+ 	# This one is extra strict with allowed versions
+ 	sco3.2v2 | sco3.2v[4-9]* | sco5v6*)

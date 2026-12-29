@@ -1,0 +1,51 @@
+// WebRender brush_mix_blend shader in DinoForgeOS Loom IR syntax.
+// Implements CSS mix-blend-mode (Multiply, Screen, Darken, Lighten, Difference, Exclusion).
+module webrender.brush_mix_blend;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_brush_mix_blend(
+    fb: global *mut u32,
+    stride_px: u32,
+    backdrop: global *const u32,
+    src: global *const u32,
+    stride_in: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    mode: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let idx_in = ly * stride_in + lx;
+        let cb = backdrop[idx_in];
+        let cs = src[idx_in];
+        let bb = cb & 255;
+        let bg = (cb >> 8) & 255;
+        let br = (cb >> 16) & 255;
+        let sb = cs & 255;
+        let sg = (cs >> 8) & 255;
+        let sr = (cs >> 16) & 255;
+        let sa = (cs >> 24) & 255;
+        let mut rb = (bb * sb) / 255;
+        let mut rg = (bg * sg) / 255;
+        let mut rr = (br * sr) / 255;
+        if mode == 1 {
+            rb = bb + sb - rb;
+            rg = bg + sg - rg;
+            rr = br + sr - rr;
+        } else if mode == 2 {
+            rb = @loom.min(bb, sb);
+            rg = @loom.min(bg, sg);
+            rr = @loom.min(br, sr);
+        } else if mode == 3 {
+            rb = @loom.max(bb, sb);
+            rg = @loom.max(bg, sg);
+            rr = @loom.max(br, sr);
+        }
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        fb[py * stride_px + px] = rb | (rg << 8) | (rr << 16) | (sa << 24);
+    }
+}

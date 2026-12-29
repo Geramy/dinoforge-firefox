@@ -1,19 +1,22 @@
-# Mozilla Firefox Cross-Compilation Config for DinoForgeOS (x86_64 Desktop / Laptop)
+# Mozilla Firefox Cross-Compilation Config for DinoForgeOS (x86_64 Desktop / Laptop & QEMU x86_64)
 ac_add_options --enable-application=browser
 ac_add_options --target=x86_64-unknown-dinoforge
 ac_add_options --enable-default-toolkit=dinoforge-loom
-ac_add_options --disable-dbus
-ac_add_options --disable-pulseaudio
-ac_add_options --disable-alsa
+ac_add_options --with-sysroot=$DINOFORGE_SYSROOT/x86_64
+ac_add_options --with-system-nspr
+ac_add_options --with-system-nss
 ac_add_options --disable-crashreporter
 ac_add_options --disable-updater
 ac_add_options --disable-tests
+ac_add_options --disable-jemalloc
+ac_add_options --without-wasm-sandboxed-libraries
 ac_add_options --enable-release
 ac_add_options --enable-optimize="-O2"
-ac_add_options --enable-eme=widevine
-ac_add_options --with-sysroot=$DINOFORGE_SYSROOT/x86_64
 
-export CC="clang --target=x86_64-unknown-none-elf -I$DINOFORGE_ROOT/runtime/sdk/libdino/include"
-export CXX="clang++ --target=x86_64-unknown-none-elf -std=c++20 -I$DINOFORGE_ROOT/runtime/sdk/libdino/include"
+mk_add_options MOZ_OBJDIR=$DINOFORGE_ROOT/target/firefox-obj-x86_64
+
+export CC="$DINOFORGE_ROOT/ports/firefox/scripts/dinoforge-cc-x86_64"
+export CXX="$DINOFORGE_ROOT/ports/firefox/scripts/dinoforge-cxx-x86_64"
+export RUSTC="$DINOFORGE_ROOT/ports/firefox/scripts/dinoforge-rustc"
 export RUST_TARGET_PATH="$DINOFORGE_ROOT/ports/firefox/targets"
 export CARGO_TARGET_X86_64_UNKNOWN_DINOFORGE_LINKER="rust-lld"

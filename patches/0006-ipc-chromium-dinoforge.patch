@@ -1,0 +1,602 @@
+From: DinoForgeOS Project <dev@dinoforge.os>
+Subject: [PATCH 6/6] ipc/chromium: native df_epoll, TaskSpawnEx, AF_UNIX SCM_RIGHTS, and VMO SHM on DinoForgeOS
+
+Ports Gecko's multi-process IPDL `ipc/chromium` runtime to DinoForgeOS:
+- `MessagePumpLibevent` -> `epoll_create1`/`epoll_ctl`/`epoll_wait` + `eventfd`
+  using DinoForgeOS's uniform 16-byte `struct epoll_event` (zero libevent, zero busy-spin)
+- `ProcessUtil::LaunchApp` -> zero-fork `posix_spawn` (`DF_SYS_TASK_SPAWN_EX` 27)
+- `IPC::Channel` -> `AF_UNIX` `socketpair` (114) + `sendmsg`/`recvmsg` (115/116) `SCM_RIGHTS`
+- `base::SharedMemory` -> `DF_SYS_VMO_CREATE` (16), `VmoMap` (17), `VmoUnmap` (18), `VmoProtect` (109)
+- `PlatformThread::CurrentId` -> `gettid()` (`DF_SYS_GETPID_TID` 122)
+
+---
+ ipc/chromium/moz.build                             |   9 +-
+ ipc/chromium/src/base/message_pump_libevent.cc     | 239 +++++++++++++++++++++
+ ipc/chromium/src/base/message_pump_libevent.h      |  21 ++
+ ipc/chromium/src/base/platform_thread_posix.cc     |   2 +
+ ipc/chromium/src/base/process_util_linux.cc        |  46 ++++
+ ipc/chromium/src/base/process_util_posix.cc        |   5 +-
+ ipc/chromium/src/base/shared_memory_posix.cc       |  96 +++++++++
+ .../src/chrome/common/ipc_channel_posix.cc         |   5 +
+ 8 files changed, 421 insertions(+), 2 deletions(-)
+
+diff --git a/ipc/chromium/moz.build b/ipc/chromium/moz.build
+index 429c068..4afa37e 100644
+--- a/ipc/chromium/moz.build
++++ b/ipc/chromium/moz.build
+@@ -57,7 +57,7 @@ if CONFIG["TARGET_KERNEL"] == "WINNT":
+         "src/chrome/common/process_watcher_win.cc",
+     ]
+ 
+-elif not CONFIG["MOZ_SYSTEM_LIBEVENT"]:
++elif not CONFIG["MOZ_SYSTEM_LIBEVENT"] and CONFIG["OS_TARGET"] != "DinoForge":
+     DIRS += ["src/third_party"]
+ 
+ if CONFIG["TARGET_KERNEL"] != "WINNT":
+@@ -121,6 +121,13 @@ if CONFIG["TARGET_KERNEL"] == "Linux":
+         DEFINES["ANDROID"] = True
+         DEFINES["_POSIX_MONOTONIC_CLOCK"] = 0
+ 
++if CONFIG["OS_TARGET"] == "DinoForge":
++    SOURCES += [
++        "src/base/process_util_linux.cc",
++        "src/base/time_posix.cc",
++    ]
++    DEFINES["XP_DINOFORGE"] = True
++
+ if CONFIG["TARGET_KERNEL"] == "SunOS":
+     SOURCES += [
+         "src/base/process_util_linux.cc",
+diff --git a/ipc/chromium/src/base/message_pump_libevent.cc b/ipc/chromium/src/base/message_pump_libevent.cc
+index 004001f..d326a7f 100644
+--- a/ipc/chromium/src/base/message_pump_libevent.cc
++++ b/ipc/chromium/src/base/message_pump_libevent.cc
+@@ -16,6 +16,244 @@
+ #include "base/logging.h"
+ #include "base/scoped_nsautorelease_pool.h"
+ #include "base/time.h"
++#if defined(XP_DINOFORGE)
++#  include <algorithm>
++#  include <sys/epoll.h>
++#  include <sys/eventfd.h>
++
++static_assert(sizeof(struct epoll_event) == 16,
++              "DinoForgeOS requires uniform 16-byte struct epoll_event");
++
++namespace base {
++
++bool MessagePumpLibevent::awake_ = false;
++
++MessagePumpLibevent::FileDescriptorWatcher::FileDescriptorWatcher()
++    : is_persistent_(false), event_(nullptr) {}
++
++MessagePumpLibevent::FileDescriptorWatcher::~FileDescriptorWatcher() {
++  StopWatchingFileDescriptor();
++}
++
++void MessagePumpLibevent::FileDescriptorWatcher::Init(event* e,
++                                                      bool is_persistent) {
++  is_persistent_ = is_persistent;
++  event_ = e;
++}
++
++event* MessagePumpLibevent::FileDescriptorWatcher::ReleaseEvent() {
++  event* e = event_;
++  event_ = nullptr;
++  return e;
++}
++
++bool MessagePumpLibevent::FileDescriptorWatcher::StopWatchingFileDescriptor() {
++  if (watched_fd_ >= 0 && epoll_fd_ >= 0) {
++    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, watched_fd_, nullptr);
++  }
++  if (pump_) {
++    pump_->RemoveWatcher(this);
++  }
++  watched_fd_ = -1;
++  epoll_fd_ = -1;
++  events_mask_ = 0;
++  watcher_ = nullptr;
++  pump_ = nullptr;
++  event_ = nullptr;
++  return true;
++}
++
++MessagePumpLibevent::SignalEvent::SignalEvent() : event_(nullptr) {}
++MessagePumpLibevent::SignalEvent::~SignalEvent() { StopCatching(); }
++void MessagePumpLibevent::SignalEvent::Init(event* e) { event_ = e; }
++event* MessagePumpLibevent::SignalEvent::ReleaseEvent() {
++  event* e = event_;
++  event_ = nullptr;
++  return e;
++}
++bool MessagePumpLibevent::SignalEvent::StopCatching() {
++  watched_sig_ = 0;
++  event_ = nullptr;
++  return true;
++}
++
++MessagePumpLibevent::MessagePumpLibevent()
++    : keep_running_(true),
++      in_run_(false),
++      epoll_fd_(-1),
++      wakeup_eventfd_(-1),
++      event_base_(nullptr),
++      wakeup_pipe_in_(-1),
++      wakeup_pipe_out_(-1),
++      wakeup_event_(nullptr) {
++  if (!Init()) NOTREACHED();
++}
++
++bool MessagePumpLibevent::Init() {
++  epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
++  if (epoll_fd_ < 0) return false;
++  wakeup_eventfd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++  if (wakeup_eventfd_ < 0) {
++    close(epoll_fd_);
++    epoll_fd_ = -1;
++    return false;
++  }
++  struct epoll_event ev{};
++  ev.events = EPOLLIN;
++  ev.data.ptr = nullptr;
++  if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wakeup_eventfd_, &ev) != 0) {
++    close(wakeup_eventfd_);
++    close(epoll_fd_);
++    wakeup_eventfd_ = -1;
++    epoll_fd_ = -1;
++    return false;
++  }
++  return true;
++}
++
++MessagePumpLibevent::~MessagePumpLibevent() {
++  for (auto* w : watchers_) {
++    if (w) {
++      w->watched_fd_ = -1;
++      w->epoll_fd_ = -1;
++      w->pump_ = nullptr;
++    }
++  }
++  watchers_.clear();
++  if (wakeup_eventfd_ >= 0) close(wakeup_eventfd_);
++  if (epoll_fd_ >= 0) close(epoll_fd_);
++}
++
++void MessagePumpLibevent::RemoveWatcher(FileDescriptorWatcher* controller) {
++  watchers_.erase(std::remove(watchers_.begin(), watchers_.end(), controller),
++                  watchers_.end());
++}
++
++bool MessagePumpLibevent::WatchFileDescriptor(int fd, bool persistent,
++                                              Mode mode,
++                                              FileDescriptorWatcher* controller,
++                                              Watcher* delegate) {
++  DCHECK(fd >= 0);
++  DCHECK(controller);
++  DCHECK(delegate);
++  uint32_t mask = 0;
++  if ((mode & WATCH_READ) != 0) mask |= EPOLLIN;
++  if ((mode & WATCH_WRITE) != 0) mask |= EPOLLOUT;
++
++  int op = EPOLL_CTL_ADD;
++  if (controller->watched_fd_ == fd && controller->epoll_fd_ == epoll_fd_) {
++    mask |= controller->events_mask_;
++    op = EPOLL_CTL_MOD;
++  } else if (controller->watched_fd_ >= 0) {
++    controller->StopWatchingFileDescriptor();
++  }
++
++  struct epoll_event ev{};
++  ev.events = mask;
++  ev.data.ptr = controller;
++  if (epoll_ctl(epoll_fd_, op, fd, &ev) != 0) {
++    return false;
++  }
++  controller->watched_fd_ = fd;
++  controller->epoll_fd_ = epoll_fd_;
++  controller->events_mask_ = mask;
++  controller->watcher_ = delegate;
++  controller->pump_ = this;
++  controller->is_persistent_ = persistent;
++  if (op == EPOLL_CTL_ADD) {
++    watchers_.push_back(controller);
++  }
++  return true;
++}
++
++bool MessagePumpLibevent::CatchSignal(int sig, SignalEvent* sigevent,
++                                      SignalWatcher* /*delegate*/) {
++  if (!sigevent || sig <= 0) return false;
++  sigevent->watched_sig_ = sig;
++  return true;
++}
++
++void MessagePumpLibevent::Run(Delegate* delegate) {
++  DCHECK(keep_running_) << "Quit must have been called outside of Run!";
++  bool old_in_run = in_run_;
++  in_run_ = true;
++  constexpr int kMaxEvents = 64;
++  struct epoll_event events[kMaxEvents];
++
++  for (;;) {
++    bool did_work = delegate->DoWork();
++    if (!keep_running_) break;
++    did_work |= delegate->DoDelayedWork(&delayed_work_time_);
++    if (!keep_running_) break;
++    if (did_work) continue;
++    did_work = delegate->DoIdleWork();
++    if (!keep_running_) break;
++    if (did_work) continue;
++
++    int timeout_ms = -1;
++    if (!delayed_work_time_.is_null()) {
++      TimeDelta delay = delayed_work_time_ - TimeTicks::Now();
++      if (delay > TimeDelta()) {
++        timeout_ms = static_cast<int>(delay.InMilliseconds());
++        if (timeout_ms <= 0) timeout_ms = 1;
++      } else {
++        delayed_work_time_ = TimeTicks();
++        continue;
++      }
++    }
++
++    int n = HANDLE_EINTR(epoll_wait(epoll_fd_, events, kMaxEvents, timeout_ms));
++    if (n <= 0) continue;
++    for (int i = 0; i < n; ++i) {
++      if (events[i].data.ptr == nullptr) {
++        uint64_t val = 0;
++        while (read(wakeup_eventfd_, &val, sizeof(val)) == sizeof(val)) {}
++        continue;
++      }
++      auto* ctrl = static_cast<FileDescriptorWatcher*>(events[i].data.ptr);
++      if (!ctrl || ctrl->watched_fd_ < 0 || !ctrl->watcher_) continue;
++      int wfd = ctrl->watched_fd_;
++      Watcher* w = ctrl->watcher_;
++      bool persist = ctrl->is_persistent_;
++      uint32_t rev = events[i].events;
++      if (!persist) {
++        ctrl->StopWatchingFileDescriptor();
++      }
++      if ((rev & EPOLLOUT) != 0) {
++        w->OnFileCanWriteWithoutBlocking(wfd);
++      }
++      if ((rev & (EPOLLIN | EPOLLERR | EPOLLHUP)) != 0) {
++        w->OnFileCanReadWithoutBlocking(wfd);
++      }
++    }
++  }
++  keep_running_ = true;
++  in_run_ = old_in_run;
++}
++
++void MessagePumpLibevent::Quit() {
++  DCHECK(in_run_);
++  keep_running_ = false;
++  ScheduleWork();
++}
++
++void MessagePumpLibevent::ScheduleWork() {
++  uint64_t one = 1;
++  ssize_t nw = HANDLE_EINTR(write(wakeup_eventfd_, &one, sizeof(one)));
++  (void)nw;
++}
++
++void MessagePumpLibevent::ScheduleDelayedWork(
++    const TimeTicks& delayed_work_time) {
++  delayed_work_time_ = delayed_work_time;
++}
++
++void MessagePumpLibevent::OnWakeup(int, short, void*) {}
++void MessagePumpLibevent::OnLibeventNotification(int, short, void*) {}
++void MessagePumpLibevent::OnLibeventSignalNotification(int, short, void*) {}
++
++}  // namespace base
++#else
+ #include "event.h"
+ #include "mozilla/ProfilerLabels.h"
+ #include "mozilla/ProfilerThreadSleep.h"
+@@ -408,3 +646,4 @@ void MessagePumpLibevent::ScheduleDelayedWork(
+ }
+ 
+ }  // namespace base
++#endif  // XP_DINOFORGE
+diff --git a/ipc/chromium/src/base/message_pump_libevent.h b/ipc/chromium/src/base/message_pump_libevent.h
+index b1a7d47..71631ba 100644
+--- a/ipc/chromium/src/base/message_pump_libevent.h
++++ b/ipc/chromium/src/base/message_pump_libevent.h
+@@ -13,6 +13,9 @@
+ // Declare structs we need from libevent.h rather than including it
+ struct event_base;
+ struct event;
++#if defined(XP_DINOFORGE)
++#  include <vector>
++#endif
+ 
+ namespace base {
+ 
+@@ -43,6 +46,13 @@ class MessagePumpLibevent : public MessagePump {
+     friend class MessagePumpLibevent;
+ 
+    private:
++#if defined(XP_DINOFORGE)
++    int watched_fd_ = -1;
++    int epoll_fd_ = -1;
++    uint32_t events_mask_ = 0;
++    Watcher* watcher_ = nullptr;
++    MessagePumpLibevent* pump_ = nullptr;
++#endif
+     bool is_persistent_;  // false if this event is one-shot.
+     event* event_;
+     DISALLOW_COPY_AND_ASSIGN(FileDescriptorWatcher);
+@@ -104,6 +114,9 @@ class MessagePumpLibevent : public MessagePump {
+     void Init(event* e);
+     event* ReleaseEvent();
+ 
++#if defined(XP_DINOFORGE)
++    int watched_sig_ = 0;
++#endif
+     event* event_;
+ 
+     DISALLOW_COPY_AND_ASSIGN(SignalEvent);
+@@ -146,6 +159,14 @@ class MessagePumpLibevent : public MessagePump {
+   // The time at which we should call DoDelayedWork.
+   TimeTicks delayed_work_time_;
+ 
++#if defined(XP_DINOFORGE)
++  // Native DinoForgeOS df_epoll + eventfd dispatcher (zero libevent).
++  int epoll_fd_;
++  int wakeup_eventfd_;
++  std::vector<FileDescriptorWatcher*> watchers_;
++  void RemoveWatcher(FileDescriptorWatcher* controller);
++#endif
++
+   // Libevent dispatcher.  Watches all sockets registered with it, and sends
+   // readiness callbacks when a socket is ready for I/O.
+   event_base* event_base_;
+diff --git a/ipc/chromium/src/base/platform_thread_posix.cc b/ipc/chromium/src/base/platform_thread_posix.cc
+index d28abbc..d18715b 100644
+--- a/ipc/chromium/src/base/platform_thread_posix.cc
++++ b/ipc/chromium/src/base/platform_thread_posix.cc
+@@ -52,6 +52,8 @@ PlatformThreadId PlatformThread::CurrentId() {
+   return port;
+ #elif defined(XP_LINUX)
+   return syscall(__NR_gettid);
++#elif defined(XP_DINOFORGE)
++  return static_cast<PlatformThreadId>(gettid());
+ #elif defined(XP_OPENBSD) || defined(XP_SOLARIS) || defined(__GLIBC__)
+   return (intptr_t)(pthread_self());
+ #elif defined(XP_NETBSD)
+diff --git a/ipc/chromium/src/base/process_util_linux.cc b/ipc/chromium/src/base/process_util_linux.cc
+index 4ea7190..a5b73d5 100644
+--- a/ipc/chromium/src/base/process_util_linux.cc
++++ b/ipc/chromium/src/base/process_util_linux.cc
+@@ -9,6 +9,9 @@
+ #include <string>
+ #include <sys/wait.h>
+ #include <unistd.h>
++#if defined(XP_DINOFORGE)
++#  include <spawn.h>
++#endif
+ 
+ #if defined(MOZ_CODE_COVERAGE)
+ #  include "nsString.h"
+@@ -248,6 +251,48 @@ Result<Ok, LaunchError> LaunchApp(const std::vector<std::string>& argv,
+   }
+ #endif
+ 
++#if defined(XP_DINOFORGE)
++  mozilla::UniquePtr<char*[]> argv_cstr(new char*[argv.size() + 1]);
++  for (size_t i = 0; i < argv.size(); i++) {
++    argv_cstr[i] = const_cast<char*>(argv[i].c_str());
++  }
++  argv_cstr[argv.size()] = nullptr;
++
++  EnvironmentArray env_storage;
++  const EnvironmentArray& envp =
++      options.full_env ? options.full_env
++                       : (env_storage = BuildEnvironmentArray(options.env_map));
++
++  posix_spawn_file_actions_t fa;
++  if (posix_spawn_file_actions_init(&fa) != 0) {
++    return Err(LaunchError("posix_spawn_file_actions_init", errno));
++  }
++  for (const auto& fdm : options.fds_to_remap) {
++    if (fdm.first >= 0 && fdm.second >= 0) {
++      (void)posix_spawn_file_actions_adddup2(&fa, fdm.first, fdm.second);
++    }
++  }
++
++  // Zero-fork process spawn via musl posix_spawn -> DF_SYS_TASK_SPAWN_EX (27).
++  pid_t pid = 0;
++  int rc = posix_spawn(&pid, argv_cstr[0], &fa, nullptr, argv_cstr.get(),
++                       envp.get());
++  posix_spawn_file_actions_destroy(&fa);
++  if (rc != 0) {
++    CHROMIUM_LOG(WARNING) << "posix_spawn() failed: " << strerror(rc);
++    return Err(LaunchError("posix_spawn", rc));
++  }
++
++  gProcessLog.print("==> process %d spawned child process %d\n",
++                    GetCurrentProcId(), pid);
++  if (options.wait) {
++    HANDLE_EINTR(waitpid(pid, nullptr, 0));
++  }
++  if (process_handle) {
++    *process_handle = pid;
++  }
++  return Ok();
++#else
+   mozilla::UniquePtr<char*[]> argv_cstr(new char*[argv.size() + 1]);
+ 
+ #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
+@@ -363,6 +408,7 @@ Result<Ok, LaunchError> LaunchApp(const std::vector<std::string>& argv,
+   if (process_handle) *process_handle = pid;
+ 
+   return Ok();
++#endif  // XP_DINOFORGE
+ }
+ 
+ }  // namespace base
+diff --git a/ipc/chromium/src/base/process_util_posix.cc b/ipc/chromium/src/base/process_util_posix.cc
+index 57ae82e..6ea3df3 100644
+--- a/ipc/chromium/src/base/process_util_posix.cc
++++ b/ipc/chromium/src/base/process_util_posix.cc
+@@ -45,7 +45,7 @@
+ // long time and OpenBSD seems to be the only Unix we target that
+ // doesn't have it.  Note that `waitid` is used to resolve a conflict
+ // with the crash reporter, which isn't available on OpenBSD.
+-#ifndef __OpenBSD__
++#if !defined(__OpenBSD__) && !defined(XP_DINOFORGE)
+ #  define HAVE_WAITID
+ #endif
+ 
+@@ -129,6 +129,9 @@ void CloseSuperfluousFds(void* aCtx, bool (*aShouldPreserve)(void*, int)) {
+ #elif defined(XP_DARWIN)
+   static const rlim_t kSystemDefaultMaxFds = 256;
+   static const char kFDDir[] = "/dev/fd";
++#elif defined(XP_DINOFORGE)
++  static const rlim_t kSystemDefaultMaxFds = 512;
++  static const char kFDDir[] = "/dev/fd";
+ #elif defined(__DragonFly__) || defined(XP_FREEBSD) || defined(XP_NETBSD) || \
+     defined(XP_OPENBSD)
+   // the getrlimit below should never fail, so whatever ..
+diff --git a/ipc/chromium/src/base/shared_memory_posix.cc b/ipc/chromium/src/base/shared_memory_posix.cc
+index bfe20e3..98ee947 100644
+--- a/ipc/chromium/src/base/shared_memory_posix.cc
++++ b/ipc/chromium/src/base/shared_memory_posix.cc
+@@ -15,6 +15,9 @@
+ #ifdef ANDROID
+ #  include "mozilla/Ashmem.h"
+ #endif
++#ifdef XP_DINOFORGE
++#  include <dinoforge/abi.h>
++#endif
+ 
+ #ifdef XP_LINUX
+ #  include "linux_memfd_defs.h"
+@@ -88,6 +91,94 @@ bool SharedMemory::UsingPosixShm() {
+   return AppendPosixShmPrefix(nullptr, 0);
+ }
+ 
++#if defined(XP_DINOFORGE)
++
++bool SharedMemory::AppendPosixShmPrefix(std::string* /*str*/, pid_t /*pid*/) {
++  return false;
++}
++
++bool SharedMemory::CreateInternal(size_t size, bool freezeable) {
++  read_only_ = false;
++  DCHECK(size > 0);
++  DCHECK(!mapped_file_);
++  DCHECK(!frozen_file_);
++
++  const size_t aligned = (size + 4095u) & ~size_t(4095u);
++  df_ssize_t cap = df_syscall6(DF_SYS_VMO_CREATE, aligned, 0, 0, 0, 0, 0);
++  if (cap < 0) {
++    CHROMIUM_LOG(WARNING) << "DF_SYS_VMO_CREATE failed: " << cap;
++    return false;
++  }
++  mapped_file_.reset(static_cast<int>(cap));
++  max_size_ = aligned;
++  freezeable_ = freezeable;
++  is_memfd_ = true;
++  return true;
++}
++
++bool SharedMemory::ReadOnlyCopy(SharedMemory* ro_out) {
++  DCHECK(mapped_file_);
++  DCHECK(!read_only_);
++  CHECK(freezeable_);
++
++  const int cap = mapped_file_.release();
++  df_ssize_t r = df_syscall6(DF_SYS_VMO_PROTECT, static_cast<uint64_t>(cap),
++                             max_size_, DF_PROT_R, 0, 0, 0);
++  if (r < 0) {
++    CHROMIUM_LOG(WARNING) << "DF_SYS_VMO_PROTECT(RO) failed: " << r;
++    return false;
++  }
++  freezeable_ = false;
++  ro_out->Close();
++  ro_out->mapped_file_.reset(cap);
++  ro_out->max_size_ = max_size_;
++  ro_out->read_only_ = true;
++  ro_out->freezeable_ = false;
++  return true;
++}
++
++bool SharedMemory::Map(size_t bytes, void* fixed_address) {
++  if (!mapped_file_) return false;
++  DCHECK(!memory_);
++  const uint32_t prot = DF_PROT_R | (read_only_ ? 0u : DF_PROT_W);
++  df_ssize_t va = df_syscall6(DF_SYS_VMO_MAP,
++                              static_cast<uint64_t>(mapped_file_.get()),
++                              static_cast<uint64_t>(prot), 0, 0, 0, 0);
++  if (va < 0) {
++    CHROMIUM_LOG(WARNING) << "DF_SYS_VMO_MAP failed: " << va;
++    return false;
++  }
++  void* mem = reinterpret_cast<void*>(static_cast<uintptr_t>(va));
++  if (fixed_address && mem != fixed_address) {
++    df_syscall6(DF_SYS_VMO_UNMAP, static_cast<uint64_t>(va), bytes, 0, 0, 0, 0);
++    return false;
++  }
++  memory_ = UniqueMapping(mem, MappingDeleter(bytes));
++  return true;
++}
++
++void* SharedMemory::FindFreeAddressSpace(size_t size) {
++  (void)size;
++  return nullptr;
++}
++
++SharedMemoryHandle SharedMemory::CloneHandle() {
++  freezeable_ = false;
++  return mozilla::UniqueFileHandle(mapped_file_.get());
++}
++
++void SharedMemory::Close(bool unmap_view) {
++  if (unmap_view && memory_) {
++    void* ptr = memory_.release();
++    df_syscall6(DF_SYS_VMO_UNMAP, reinterpret_cast<uint64_t>(ptr),
++                max_size_, 0, 0, 0, 0);
++  }
++  mapped_file_ = nullptr;
++  frozen_file_ = nullptr;
++}
++
++#else
++
+ #ifdef ANDROID
+ 
+ // Android has its own shared memory API, ashmem.  It doesn't support
+@@ -560,4 +654,6 @@ void SharedMemory::Close(bool unmap_view) {
+ #endif
+ }
+ 
++#endif  // XP_DINOFORGE
++
+ }  // namespace base
+diff --git a/ipc/chromium/src/chrome/common/ipc_channel_posix.cc b/ipc/chromium/src/chrome/common/ipc_channel_posix.cc
+index 19e777a..14f071b 100644
+--- a/ipc/chromium/src/chrome/common/ipc_channel_posix.cc
++++ b/ipc/chromium/src/chrome/common/ipc_channel_posix.cc
+@@ -158,6 +158,10 @@ void Channel::ChannelImpl::SetPipe(int fd) {
+   pipe_ = fd;
+   pipe_buf_len_ = 0;
+   if (fd >= 0) {
++#if defined(XP_DINOFORGE)
++    pipe_buf_len_ = 65536u;
++    return;
++#else
+     int buf_len;
+     socklen_t optlen = sizeof(buf_len);
+     if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_len, &optlen) != 0) {
+@@ -168,6 +172,7 @@ void Channel::ChannelImpl::SetPipe(int fd) {
+     CHECK(optlen == sizeof(buf_len));
+     CHECK(buf_len > 0);
+     pipe_buf_len_ = static_cast<unsigned>(buf_len);
++#endif
+   }
+ }
+ 

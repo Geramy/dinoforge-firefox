@@ -1,0 +1,33 @@
+// WebRender cs_clip_box_shadow shader in DinoForgeOS Loom IR syntax.
+// Evaluates 9-patch stretched/tiled blurred box-shadow clip masks.
+module webrender.cs_clip_box_shadow;
+
+@kernel(targets = ["gfx1151", "gfx1100", "gfx1201", "gfx942", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn wr_cs_clip_box_shadow(
+    mask: global *mut u32,
+    stride_px: u32,
+    shadow_patch: global *const u32,
+    patch_stride: u32,
+    patch_w: u32,
+    patch_h: u32,
+    rect_x: u32,
+    rect_y: u32,
+    rect_w: u32,
+    rect_h: u32,
+    clip_mode: u32
+) {
+    let lx = @loom.global_id_x();
+    let ly = @loom.global_id_y();
+    if lx < rect_w && ly < rect_h {
+        let sx = @loom.min((lx * patch_w) / rect_w, patch_w - 1);
+        let sy = @loom.min((ly * patch_h) / rect_h, patch_h - 1);
+        let sample = shadow_patch[sy * patch_stride + sx];
+        let mut alpha = (sample >> 24) & 255;
+        if clip_mode == 1 {
+            alpha = 255 - alpha;
+        }
+        let px = rect_x + lx;
+        let py = rect_y + ly;
+        mask[py * stride_px + px] = alpha | (alpha << 8) | (alpha << 16) | (alpha << 24);
+    }
+}

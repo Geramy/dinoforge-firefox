@@ -12,7 +12,7 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__has_include)
+#if !defined(DF_STANDALONE_SHIM) && defined(__has_include)
 #if __has_include(<dinoforge/firefox_posix.h>)
 #include <dinoforge/firefox_posix.h>
 #endif
@@ -210,7 +210,8 @@ int main() {
     assert(win.AttachHandle(shell_handle));
     assert(win.Surface().IsAttached());
     assert(win.Surface().Pixels() != nullptr);
-    assert(win.Surface().CompiledShaderCount() == 5);
+    assert(win.Surface().CompiledShaderCount() == 14);
+    assert(win.SetTitle("DinoForge Firefox Test"));
 
     // Frame 1: initial full present
     assert(win.FlushToCompositor());
@@ -283,10 +284,74 @@ int main() {
     assert(win.CursorX() == 310u && win.CursorY() == 230u);
     assert(win.TouchStrokePoints() == 3u); // TouchDown + 2 Swype TouchMoves
     assert(win.LastKeyChar() == 'd');
+    // HW keyboard event 'd' suppressed OSK; verify OSK avoidance when touch activates OSK
+    assert(win.IsHardwareKeyboardActive());
+    assert(win.IsOskSuppressed());
+    assert(win.OskHeightPx() == 0u);
+    GeckoInputEvent touch_wake{};
+    touch_wake.kind = InputKind::TouchDown;
+    touch_wake.x_or_char = 120u;
+    touch_wake.y_or_pressed = 300u;
+    assert(win.DispatchInput(touch_wake));
+    GeckoInputEvent osk_show{};
+    osk_show.kind = InputKind::OskHeight;
+    osk_show.x_or_char = 160u;
+    osk_show.y_or_pressed = 1u;
+    assert(win.DispatchInput(osk_show));
     assert(win.OskHeightPx() == 160u);
     assert(win.EffectiveViewportHeight() == 240u); // 400 - 160 OSK avoidance
+    win.SetFocusedInputRect(40u, 280u, 300u, 32u);
+    assert(win.OskAvoidanceScrollOffsetY() == 84u); // (280 + 32 + 12) - 240
+
+    // Wheel scroll + IME preedit/commit + Swype word + HiDPI resize/DPI change
+    GeckoInputEvent wheel_ev{};
+    wheel_ev.kind = InputKind::Wheel;
+    wheel_ev.delta_x = 0;
+    wheel_ev.delta_y = -120;
+    assert(win.DispatchInput(wheel_ev));
+    assert(win.ScrollDeltaY() == -120 && win.WheelEvents() == 1u);
+
+    GeckoInputEvent preedit{};
+    preedit.kind = InputKind::ImePreedit;
+    std::memcpy(preedit.text_utf8, "dino", 4);
+    preedit.text_len = 4u;
+    assert(win.DispatchInput(preedit));
+    assert(win.IsComposing() && win.PreeditText() == "dino");
+
+    GeckoInputEvent commit{};
+    commit.kind = InputKind::ImeCommit;
+    std::memcpy(commit.text_utf8, "dinoforge", 9);
+    commit.text_len = 9u;
+    assert(win.DispatchInput(commit));
+    assert(!win.IsComposing() && win.ImeCommitCount() == 1u);
+
+    win.ApplyDpiChange(2000u);
+    assert(win.ScaleMilli() == 2000u && std::fabs(win.Dpi() - 192.0f) < 0.1f);
     assert(win.IsFocused());
     assert(win.IsCloseRequested());
+
+    // ScreenManager, Clipboard, and LookAndFeel verification
+    DinoforgeScreenInfo screen_info;
+    screen_info.UpdateFromHandle(shell_handle);
+    assert(screen_info.Width() == 640u && screen_info.Height() == 400u);
+    assert(screen_info.FormFactor() == DF_FORM_PHONE);
+
+    DinoforgeClipboard clip;
+    assert(clip.SetText("https://dinoforge.os/\xF0\x9F\xA6\x95", 25));
+    std::string clip_out;
+    assert(clip.GetText(clip_out));
+    assert(clip_out == "https://dinoforge.os/\xF0\x9F\xA6\x95");
+    assert(clip.HasMatchingFlavor("text/unicode"));
+    assert(clip.HasMatchingFlavor("text/plain"));
+
+    DinoforgeLookAndFeel laf;
+    laf.BindBootFormFactor(shell_handle.form_factor);
+    assert(laf.BootFormFactor() == DF_FORM_PHONE);
+    assert(laf.TouchSupported());
+    auto dark_pal = laf.Palette(true);
+    auto light_pal = laf.Palette(false);
+    assert(dark_pal.window_bg_rgba != light_pal.window_bg_rgba);
+    assert(dark_pal.titlebar_radius_px == 20u);
 
     assert(shell.UnregisterFd(sp[0]));
     assert(df_sp_close(sp[0]) == 0);
